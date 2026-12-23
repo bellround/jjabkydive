@@ -198,10 +198,10 @@ final class Actions {
             if index > 0 {
                 Thread.sleep(forTimeInterval: 0.04)
                 guard !safety.needsLook else { throw Failure("The user stepped in after \(index) keys. Look again first.") }
-                try requireFront()
-                if !harmless.contains(code), screen.focused()?.isSecure == true {
-                    throw Failure("Stopped after \(index) keys: this is a password field. The user has to type it.")
-                }
+                do {
+                    try requireFront()
+                    try requireOwnFocus(secureAllowed: harmless.contains(code))
+                } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
             }
             try key(code, flags, task)
         }
@@ -230,10 +230,16 @@ final class Actions {
         guard now?.element == seenFocus?.element, now?.role == seenFocus?.role, now?.label == seenFocus?.label else {
             throw Failure("The keyboard focus moved just now. Nothing was typed. Call look and try again.")
         }
+        try requireOwnFocus(secureAllowed: secureAllowed)
+    }
+
+    /// The keyboard goes to the target app, and not into a password field.
+    private func requireOwnFocus(secureAllowed: Bool) throws {
+        let target = try screen.requireTarget()
         if let focus = screen.focused(), let pid = focus.pid {
             // Safari's page content lives in another process, but its window belongs to Safari.
             guard pid == target.processIdentifier || focus.child(kAXWindowAttribute)?.pid == target.processIdentifier else {
-                throw Failure("The keyboard focus is in another app. Nothing was typed. Click the field first.")
+                throw Failure("The keyboard focus is in another app. Click the field first.")
             }
             if focus.isSecure && !secureAllowed { throw Failure("This is a password field. The user has to type it.") }
         } else {

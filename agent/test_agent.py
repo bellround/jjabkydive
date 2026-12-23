@@ -228,9 +228,9 @@ async def test_press_keys():
     assert A.risks("press_keys", keys("left", "Return", "enter"), {}) == [("enter", "")]
     # Tab may land on a button that space would press, so the text field seen before does not count.
     assert A.risks("press_keys", keys("space"), button) == [] and A.risks("press_keys", keys("tab", "space"), button) == [("coordinate_click", "")]
-    s = Swift("risky", [YES])
+    s = Swift("risky", [YES], element={"role": "AXTextArea", "label": "메모"})
     await s.agent.act("press_keys", keys("left", "left", "enter"))
-    assert s.questions == ["Discord에서 차례로 누르기: left×2, enter. 진행할까?"] and s.ran == ["press_keys"]
+    assert s.questions == ["Discord에서 차례로 누르기: left×2, enter (처음 선택된 요소: '메모'). 뒤쪽 Enter나 Space가 무엇을 누를지는 확인할 수 없음. 진행할까?"] and s.ran == ["press_keys"]
     for bad in ([], ["left"] * 61, ["enter+"]):
         await refused(wrap(bad))
     assert A.usage({"unifiedWindows": {"five_hour": {"utilization": 0.03}, "seven_day": {"utilization": 0.71}}}) == "요금제 사용량: 5시간 3% · 주간 71%"

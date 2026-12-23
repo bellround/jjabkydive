@@ -214,7 +214,13 @@ def describe(name: str, args: dict, info: dict) -> str:
                 runs[-1][1] += 1
             else:
                 runs.append([key, 1])
-        return f"{app}에서 차례로 누르기: " + ", ".join(k if n == 1 else f"{k}×{n}" for k, n in runs)
+        focus = clean(element.get("label", ""))
+        text = f"{app}에서 차례로 누르기: " + ", ".join(k if n == 1 else f"{k}×{n}" for k, n in runs)
+        if focus:
+            text += f" (처음 선택된 요소: '{focus}')"
+        if len(args["keys"]) > 1 and {k for k, _ in risks(name, args, info)} & {"enter", "coordinate_click"}:
+            text += ". 뒤쪽 Enter나 Space가 무엇을 누를지는 확인할 수 없음"
+        return text
     if name == "type_text":
         warn = "\n줄바꿈이 있어 터미널이면 명령이 바로 실행될 수 있음." if risks(name, args, info) and NEWLINE.search(args["text"]) else ""
         return f"{app}에 아래 글 입력하기{warn}\n---\n{args['text']}\n---\n"
