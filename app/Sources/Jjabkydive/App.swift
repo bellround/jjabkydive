@@ -125,16 +125,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.safety.block()  // the old task must not act any more, whatever Python does
         task += 1
         let front = NSWorkspace.shared.frontmostApplication
-        let target = strokes.isEmpty ? front : Self.app(under: Drawing.areas(strokes)[0]) ?? front
+        let drawnOn = Drawing.areas(strokes).map(Self.window(under:))
+        let target = drawnOn.first.flatMap { $0 }.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? front
         if target != front { target?.activate() }
         busy = true
+        actions.safety.prepare()
         work("생각 중")
         let current = task, mode = mode, model = model
         Actions.queue.async { [self] in
             actions.screen.target = target
             actions.screen.invalidate()
             let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
-            let circled = strokes.isEmpty ? nil : circled(strokes)
+            let circled = strokes.isEmpty ? nil : circled(strokes, on: drawnOn)
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
                 actions.safety.begin(current)
@@ -147,7 +149,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// What the user drew around: the elements there, and a picture with the drawing on it.
-    private func circled(_ strokes: [[CGPoint]]) -> [String: Any] {
+    private func circled(_ all: [[CGPoint]], on windows: [Window?]) -> [String: Any] {
+        guard let window = windows[0] else { return ["text": "The user drew where there is no app window."] }
+        do { try actions.screen.select(windowAt: window.frame) } catch {
+            return ["text": (error as? Failure)?.text ?? error.localizedDescription]
+        }
+        let strokes = zip(all, windows).filter { $1 == window }.map(\.0)
         var text = "", image: String?
         do { text = try actions.screen.look(within: Drawing.areas(strokes)) } catch { text = (error as? Failure)?.text ?? error.localizedDescription }
         do {
@@ -155,19 +162,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             text += "\n" + shot.text
             image = shot.jpeg
         } catch { text += "\nNo picture: " + ((error as? Failure)?.text ?? error.localizedDescription) }
+        if strokes.count < all.count { text += "\n\(all.count - strokes.count) more strokes were on other windows and are not shown. Tell the user." }
         var result: [String: Any] = ["text": text]
         result["image"] = image
         return result
     }
 
-    /// The app whose window is on top at the middle of the drawing.
-    private static func app(under area: CGRect) -> NSRunningApplication? {
+    private struct Window: Equatable { let pid: pid_t, frame: CGRect }
+
+    /// The window on top at the middle of the drawing.
+    private static func window(under area: CGRect) -> Window? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         for window in windows where window[kCGWindowLayer as String] as? Int == 0 {
             guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
                   let bounds = window[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: bounds),
                   frame.contains(CGPoint(x: area.midX, y: area.midY)) else { continue }
-            return NSRunningApplication(processIdentifier: pid)
+            return Window(pid: pid, frame: frame)
         }
         return nil
     }
@@ -424,7 +434,11 @@ func selfCheck() {
     expect(Screen.samePatch(empty, caret, x: 100, y: 50), "a blinking cursor is not a change")
 
     let safety = Safety()
+    safety.prepare()
+    safety.intervened()
     safety.begin(3)
+    expect(safety.needsLook, "stepping in while a task starts is not forgotten")
+    safety.looked()
     expect(safety.allows(3) && !safety.allows(2), "only the current task may act")
     safety.intervened()
     expect(safety.needsLook && !safety.quiet, "stepping in pauses and asks for a new look")

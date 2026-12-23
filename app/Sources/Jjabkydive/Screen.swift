@@ -157,6 +157,28 @@ final class Screen {
         throw Failure("The target app has no open window.")
     }
 
+    /// Makes the window with this frame the one everything else here works on.
+    func select(windowAt frame: CGRect) throws {
+        let target = try requireTarget()
+        func near(_ other: CGRect?) -> Bool {
+            guard let other else { return false }
+            return abs(other.minX - frame.minX) < 2 && abs(other.minY - frame.minY) < 2
+                && abs(other.width - frame.width) < 2 && abs(other.height - frame.height) < 2
+        }
+        for attempt in 0..<15 {
+            let isFront = DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier }
+            if isFront, near(try? window().frame) { return }
+            if attempt == 0 {
+                let windows: [AXUIElement] = AXUIElement.app(target.processIdentifier).get(kAXWindowsAttribute) ?? []
+                guard let match = windows.first(where: { near($0.frame) }) else { break }
+                AXUIElementSetAttributeValue(match, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementPerformAction(match, kAXRaiseAction as CFString)
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw Failure("The window the user drew on could not be brought to the front. Ask them to click it and draw again.")
+    }
+
     /// Chromium and Electron build their accessibility tree only when asked.
     private func wake(_ target: NSRunningApplication) {
         guard awake.insert(target.processIdentifier).inserted else { return }

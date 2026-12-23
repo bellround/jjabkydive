@@ -9,7 +9,9 @@ final class Safety {
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
-    func begin(_ task: Int) { locked { _task = task; _running = true; _needsLook = false } }
+    /// Before the first reading for a new task. Stepping in after this counts, even before `begin`.
+    func prepare() { locked { _needsLook = false } }
+    func begin(_ task: Int) { locked { _task = task; _running = true } }
     func block() { locked { _running = false } }
     func allows(_ task: Int) -> Bool { locked { _running && _task == task } }
     /// The user clicked, typed or scrolled somewhere: whatever Claude saw may be gone.
@@ -47,10 +49,10 @@ final class Actions {
             guard safety.allows(task) else { throw Failure("The user stopped this task.") }
             switch tool {
             case "look":
-                safety.looked()
+                forgetAfterIntervention()
                 return ["ok": true, "text": try screen.look()]
             case "screenshot":
-                safety.looked()
+                forgetAfterIntervention()
                 let shot = try screen.screenshot()
                 return ["ok": true, "text": shot.text, "image": shot.jpeg]
             case "show":
@@ -68,6 +70,12 @@ final class Actions {
         } catch {
             return ["ok": false, "text": error.localizedDescription]
         }
+    }
+
+    /// What was read before the user stepped in must not become usable again.
+    private func forgetAfterIntervention() {
+        if safety.needsLook { screen.invalidate() }
+        safety.looked()
     }
 
     /// Points at something without touching the app.
