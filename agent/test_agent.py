@@ -301,7 +301,18 @@ async def test_record():
         lines = [json.loads(line) for line in file.read_text().splitlines()]
         assert [(e["kind"], e["text"]) for e in lines] == [
             ("did", "Discord에서 '메모' 누르기"), ("did", "Discord에 입력: 안녕\n둘째"),
-            ("refused", "Discord에서 Enter 누르기 (선택된 요소: '메모') (실행 안 함)")]
+            ("refused", "Discord에서 키 1개 누르기 (실행 안 함)")]
+        # Swift refuses password fields; the text must not end up in the record either.
+        async def refuse(name, args):
+            if name != "describe":
+                raise A.Refused("This is a password field.")
+            return {"info": {"app": DISCORD, "terminal": False}}
+
+        s.agent.mode, s.agent.call = "never", refuse
+        for name, args in (("type_text", {"text": "hunter2"}), ("press_keys", {"keys": list("hunter2")}), ("press_key", {"key": "h"})):
+            await refused(s.agent.act(name, args))
+        text = file.read_text()
+        assert "hunter2" not in text and "h, u" not in text and "글 7자 입력 (끝까지 못 함)" in text and "키 7개" in text
         s.agent.history = Path("/dev/null/x")
         s.agent.record("did", "a")  # not being able to write must not stop anything
 

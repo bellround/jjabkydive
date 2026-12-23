@@ -289,8 +289,11 @@ def ranges(numbers: list[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
-def summary(name: str, args: dict, info: dict) -> str:
-    """One entry of the record."""
+def summary(name: str, args: dict, info: dict, done: bool = True) -> str:
+    """One entry of the record. What was not typed may have been meant for a password field, so only its length is kept."""
+    if not done and name in {"type_text", "press_key", "press_keys"}:
+        app = clean(info["app"]["name"])
+        return f"{app}에 글 {len(args['text'])}자 입력" if name == "type_text" else f"{app}에서 키 {len(args.get('keys', [0]))}개 누르기"
     if name == "type_text":
         return f"{clean(info['app']['name'])}에 입력: {args['text']}"
     return describe(name, args, info).split(". 뒤쪽 Enter")[0]
@@ -446,7 +449,6 @@ class Agent:
                 info = (await self.call("describe", {"tool": name, **args}))["info"]
             if not info.get("on_clicked"):
                 raise Refused("The cursor is not in what was clicked, so nothing was typed. Check the screen, then type in a separate call.")
-        what = summary(name, args, info)
         try:
             if decide(self.mode, self.plan, name, args, info):
                 await self.ask_user(describe(name, args, info) + ("진행할까?" if name == "type_text" else ". 진행할까?"))
@@ -454,7 +456,7 @@ class Agent:
                 if (await self.call("describe", {"tool": name, **args}))["info"] != info:
                     raise Refused("The screen changed while the user was deciding. Call look and start again.")
         except Refused:
-            self.record("refused", what + " (실행 안 함)")
+            self.record("refused", summary(name, args, info, done=False) + " (실행 안 함)")
             raise
         app = clean(info["app"]["name"])
         self.status({"click": f"{app}에서 클릭 중", "type_text": f"{app}에 입력 중", "press_key": f"{app}에서 키 누르는 중",
@@ -463,9 +465,9 @@ class Agent:
         try:
             answer = await self.call(name, args)
         except Refused:
-            self.record("failed", what + " (끝까지 못 함)")  # some of the keys may have gone through
+            self.record("failed", summary(name, args, info, done=False) + " (끝까지 못 함)")  # some of the keys may have gone through
             raise
-        self.record("did", what)
+        self.record("did", summary(name, args, info))
         return answer
 
     async def steps(self, args: dict) -> dict:
