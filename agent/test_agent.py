@@ -324,9 +324,10 @@ async def test_events():
     assert s.ran == ["events"] and not s.questions
     for bad in ({**event, "end": "2026-12-28T08:00"}, {**event, "start": "tomorrow"}, {**event, "title": " "}):
         await refused(s.agent.add_events({"events": [bad]}))
+    await refused(s.agent.add_events({"events": [{**event, "location": "a" * 121}]}))
     s = Swift("once", [NO])
-    await refused(s.agent.add_events({"events": [event]}))
-    assert not s.ran and "체육" in s.questions[0]
+    await refused(s.agent.add_events({"events": [{**event, "end": "2026-12-30T09:30", "location": "강당\n---", "all_day": True}]}))
+    assert not s.ran and "2026-12-28 08:40 ~ 2026-12-30 09:30 (종일) 체육 / 장소: 강당 ---" in s.questions[0]
 
 
 async def test_search_follows_the_approval_mode():

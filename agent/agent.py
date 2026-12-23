@@ -555,7 +555,9 @@ class Agent:
 
     async def add_events(self, args: dict) -> dict:
         events = check_events(args["events"])
-        lines = [f"{e['start'].replace('T', ' ')}~{e['end'].split('T')[1]} {clean(e['title'])}" for e in events]
+        # Everything that is written, in full: this is what the user agrees to.
+        lines = [f"{e['start']} ~ {e['end']}".replace("T", " ") + (" (종일)" if e["all_day"] else "") + f" {e['title']}"
+                 + (f" / 장소: {e['location']}" if e["location"] else "") for e in events]
         what = f"캘린더에 일정 {len(events)}개 추가"
         async with self.lock:
             try:
@@ -951,14 +953,18 @@ def find_named(screen: str, name: str, which: str | None = None) -> str | None:
 def check_events(events: list[dict]) -> list[dict]:
     if not 1 <= len(events) <= 60:
         raise Refused("Give 1 to 60 events.")
+    checked = []
     for e in events:
         try:
             start, end = (datetime.strptime(e[k], "%Y-%m-%dT%H:%M") for k in ("start", "end"))
         except ValueError:
             raise Refused("start and end look like 2026-12-24T08:40, in local time.") from None
-        if end < start or not e["title"].strip():
-            raise Refused("Every event needs a title and an end that is not before its start.")
-    return events
+        title, location = plain(e["title"]), plain(e.get("location") or "")
+        if end < start or not title or len(title) > 120 or len(location) > 120:
+            raise Refused("Every event needs a title, an end that is not before its start, and at most 120 characters per text.")
+        checked.append({"title": title, "start": f"{start:%Y-%m-%dT%H:%M}", "end": f"{end:%Y-%m-%dT%H:%M}", "location": location,
+                        "all_day": bool(e.get("all_day"))})
+    return checked
 
 
 def check_click(args: dict) -> dict:
