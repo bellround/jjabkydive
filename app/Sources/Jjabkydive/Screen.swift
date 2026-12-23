@@ -251,23 +251,35 @@ final class Screen {
         return point
     }
 
-    /// Compares the 80x80 pixels around a point. Tolerates a blinking cursor, not a different button.
+    /// Right at the point nothing may differ, in any colour channel, except a text cursor (up to 2 columns wide).
+    /// Further out, small changes such as a clock or a badge are fine.
     static func samePatch(_ a: CGImage, _ b: CGImage, x: Double, y: Double) -> Bool {
-        let side = 80
-        func gray(_ image: CGImage) -> [UInt8]? {
-            let area = CGRect(x: x - 40, y: y - 40, width: 80, height: 80).integral
-                .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            var pixels = [UInt8](repeating: 0, count: side * side)
-            guard let part = image.cropping(to: area),
-                  let context = CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
-                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-            context.draw(part, in: CGRect(x: 0, y: 0, width: side, height: side))
-            return pixels
+        guard a.width == b.width, a.height == b.height,
+              let near = changes(a, b, x, y, radius: 12), let far = changes(a, b, x, y, radius: 40) else { return false }
+        // ponytail: fixed thresholds; loosen if animated apps refuse too often
+        return Set(near.map(\.column)).count <= 2 && far.count < 80 * 80 / 50
+    }
+
+    private static func changes(_ a: CGImage, _ b: CGImage, _ x: Double, _ y: Double, radius: Double) -> [(column: Int, row: Int)]? {
+        let area = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2).integral
+            .intersection(CGRect(x: 0, y: 0, width: a.width, height: a.height))
+        guard !area.isEmpty else { return nil }
+        let width = Int(area.width), height = Int(area.height)
+        func pixels(_ image: CGImage) -> [UInt8]? {
+            var data = [UInt8](repeating: 0, count: width * height * 4)
+            let drawn = data.withUnsafeMutableBytes { bytes -> Bool in
+                guard let part = image.cropping(to: area),
+                      let context = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+                context.draw(part, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            return drawn ? data : nil
         }
-        guard a.width == b.width, a.height == b.height, let first = gray(a), let second = gray(b) else { return false }
-        // ponytail: fixed threshold; loosen if animated apps refuse too often
-        let changed = zip(first, second).count { abs(Int($0) - Int($1)) > 24 }
-        return changed < side * side / 50
+        guard let first = pixels(a), let second = pixels(b) else { return nil }
+        return (0..<width * height).compactMap { i in
+            (0..<3).contains { abs(Int(first[i * 4 + $0]) - Int(second[i * 4 + $0])) > 16 } ? (i % width, i / width) : nil
+        }
     }
 
     private func capture() throws -> (ShotMap, CGImage) {

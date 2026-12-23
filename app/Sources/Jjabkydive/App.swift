@@ -306,18 +306,23 @@ func selfCheck() {
     let next = versions.add { _ in .tree([7: "other"]) }
     expect(next > shot && fails { _ = try versions.element("\(tree):7") }, "old version numbers are never reused")
 
-    func picture(_ button: CGRect?) -> CGImage {
+    func picture(_ button: CGRect?, _ color: NSColor = .black) -> CGImage {
         let context = CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         context.setFillColor(.white)
         context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
-        context.setFillColor(.black)
+        context.setFillColor(color.cgColor)
         if let button { context.fill(button) }
         return context.makeImage()!
     }
     // Drawing counts from the bottom, screenshots from the top: y 240...260 is 40...60 from the top.
     let empty = picture(nil), button = picture(CGRect(x: 90, y: 240, width: 40, height: 20)), caret = picture(CGRect(x: 100, y: 240, width: 1, height: 18))
     expect(!Screen.samePatch(empty, button, x: 100, y: 50) && Screen.samePatch(empty, button, x: 300, y: 250), "a new button at the point is noticed")
+    let icon = picture(CGRect(x: 97, y: 247, width: 6, height: 6))
+    expect(!Screen.samePatch(empty, icon, x: 100, y: 50), "a tiny icon at the point is noticed")
+    let spot = CGRect(x: 90, y: 240, width: 20, height: 20)
+    let red = picture(spot, NSColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 1)), green = picture(spot, NSColor(red: 0.2, green: 0.5, blue: 0.2, alpha: 1))
+    expect(!Screen.samePatch(red, green, x: 100, y: 50), "a colour change is noticed")
     expect(Screen.samePatch(empty, caret, x: 100, y: 50), "a blinking cursor is not a change")
 
     let safety = Safety()
