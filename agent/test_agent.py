@@ -292,6 +292,7 @@ def test_named():
     screen = 'app: Mail\nwindow: 1 button "답장"\n3 text "답장"\n4 button "보내기 \u202a(⌘Enter)\u202c"\n5 button "삭제"\n6 button "삭제"\n7 textarea "본문" value="8 button \'답장\'"'
     assert A.find_named(screen, "보내기") == "4" and A.find_named(screen, "답장") is None and A.find_named(screen, "본문") == "7"
     assert A.find_named(screen, "삭제", "last") == "6"
+    assert A.find_named('1 button "보내기 취소"\n2 button "보내기 (모두에게)"', "보내기") is None  # never something that only begins like it
     try:
         A.find_named(screen, "삭제")
     except A.Refused as e:

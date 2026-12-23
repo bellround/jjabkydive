@@ -162,7 +162,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             actions.screen.forget()
             let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
             let circled = strokes.isEmpty ? nil : circled(strokes, on: drawnOn)
-            let seen = circled == nil && AXIsProcessTrusted() ? try? actions.screen.look() : nil  // saves Claude from asking for it
+            let isPrivate = Self.isPrivate(target?.bundleIdentifier ?? "")
+            let seen = circled == nil && !isPrivate && AXIsProcessTrusted() ? try? actions.screen.look() : nil  // saves Claude from asking for it
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
                 actions.safety.begin(current)
@@ -173,6 +174,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 post(ask)
             }
         }
+    }
+
+    /// Apps full of passwords. Their window goes to Claude only when the request really needs it, never by itself.
+    static func isPrivate(_ bundle: String) -> Bool {
+        let id = bundle.lowercased()
+        return ["password", "keychain", "bitwarden", "lastpass", "dashlane", "keepass", "enpass", "authenticator", "authy"].contains { id.contains($0) }
     }
 
     /// What the user drew around: the elements there, and a picture with the drawing on it.
@@ -516,6 +523,8 @@ func selfCheck() {
     func fails(_ body: () throws -> Void) -> Bool { do { try body(); return false } catch { return true } }
     expect(Screen.isRepeated("회의 시간", in: "박지훈 회의 시간 변경") && !Screen.isRepeated("삭제", in: "박지훈") && !Screen.isRepeated("박지훈", in: ""),
            "text already in its table cell is listed once")
+    expect(AppDelegate.isPrivate("com.1password.1password") && AppDelegate.isPrivate("com.apple.Passwords") && !AppDelegate.isPrivate("com.google.Chrome"),
+           "password apps are not sent along with a question")
     let actions = Actions()
     actions.safety.begin(1)
     actions.safety.menuOpen = true

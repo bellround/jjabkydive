@@ -551,7 +551,8 @@ class Agent:
                 return found, screen
             await asyncio.sleep(0.12)
             screen = (await self.call("look", {"keep": True}))["screen"]
-        raise Refused(f"Nothing to click is called {step['name']!r}.")
+        near = [line for line in (screen or "").split("\n") if plain(step["name"]) in plain(line)][:5]
+        raise Refused(f"Nothing to click is called exactly {step['name']!r}." + (" Similar:\n" + "\n".join(line[:200] for line in near) if near else ""))
 
     async def add_events(self, args: dict) -> dict:
         events = check_events(args["events"])
@@ -940,11 +941,11 @@ def plain(name: str) -> str:
 
 
 def find_named(screen: str, name: str, which: str | None = None) -> str | None:
-    """The id of the one thing that can be clicked and has this name, or whose name starts with it."""
+    """The id of the one thing that can be clicked and has this name. Only a shortcut at the end, as in "Send (⌘Enter)", may be left out."""
     rows = [(m[1], plain(m[3])) for m in map(re.compile(r'(\d+) (\w+) "([^"]*)"').match, screen.split("\n"))
             if m and m[2] not in {"text", "heading", "image"}]
     name = plain(name)
-    found = [i for i, label in rows if label == name] or [i for i, label in rows if label.startswith(name)]
+    found = [i for i, label in rows if label == name] or [i for i, label in rows if re.sub(r" ?\([⌘⌥⌃⇧][^()]*\)$", "", label) == name]
     if len(found) > 1 and which not in {"first", "last"}:
         raise Refused(f"{len(found)} things are called {name!r}: ids {', '.join(found[:8])}. Use an id, or which=first or last.")
     return found[-1 if which == "last" else 0] if found else None
