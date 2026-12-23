@@ -225,6 +225,11 @@ struct ChatInput: NSViewRepresentable {
 final class InputView: NSTextView {
     weak var model: ChatModel?
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.makeFirstResponder(self)
+    }
+
     override func keyDown(with event: NSEvent) {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn && hasMarkedText() {

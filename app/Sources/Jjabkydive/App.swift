@@ -313,5 +313,5 @@ func selfCheck() {
     expect(safety.needsLook && !safety.quiet, "stepping in pauses and asks for a new look")
     safety.block()
     expect(!safety.allows(3), "stop blocks at once")
-    expect((try? Actions.keyCode("cmd+Shift+a"))?.0 == kVK_ANSI_A && fails { _ = try Actions.keyCode("hyper+a") }, "key names")
+    expect((try? Actions.keyCode("cmd+Shift+a"))?.0 == kVK_ANSI_A && fails { _ = try Actions.keyCode("hyper+a") } && fails { _ = try Actions.keyCode("enter+") }, "key names")
 }

@@ -31,7 +31,7 @@ PLIST
 
 # A real certificate keeps the macOS permissions across rebuilds; an ad-hoc signature (-) loses them.
 identity=$(security find-identity -v -p codesigning | awk 'NR==1 && $2 ~ /^[0-9A-F]{40}$/ {print $2}')
-codesign --force --sign "${identity:--}" "$app"
+codesign --force --options runtime --sign "${identity:--}" "$app"
 
 "$app/Contents/MacOS/Jjabkydive" --self-check
 echo "built $app"

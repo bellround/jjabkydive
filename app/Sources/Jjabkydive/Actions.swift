@@ -27,6 +27,7 @@ final class Actions {
 
     let screen = Screen()
     let safety = Safety()
+    private var seenFocus: Node?  // what the approval check was told about the keyboard focus
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
     var passThrough: (Bool) -> Void = { _ in }
@@ -76,10 +77,16 @@ final class Actions {
         if tool == "click", let id = args["element"] as? String {
             let node = try screen.versions.element(id)
             info["element"] = ["role": node.role, "label": node.label]
-        } else if tool == "press_key", let focus = AXUIElement.app(target.processIdentifier).child(kAXFocusedUIElementAttribute) {
-            info["element"] = ["role": focus.role, "label": focus.label]
+        } else if tool == "press_key" || tool == "type_text" {
+            seenFocus = focusNode(target)
+            if let seenFocus { info["element"] = ["role": seenFocus.role, "label": seenFocus.label] }
         }
         return info
+    }
+
+    private func focusNode(_ target: NSRunningApplication) -> Node? {
+        AXUIElement.app(target.processIdentifier).child(kAXFocusedUIElementAttribute)
+            .map { Node(element: $0, role: $0.role, label: $0.label) }
     }
 
     // MARK: Acting
@@ -147,6 +154,10 @@ final class Actions {
 
     private func requireFocus(secureAllowed: Bool) throws {
         let target = try screen.requireTarget()
+        let now = focusNode(target)
+        guard now?.element == seenFocus?.element, now?.role == seenFocus?.role, now?.label == seenFocus?.label else {
+            throw Failure("The keyboard focus moved just now. Nothing was typed. Call look and try again.")
+        }
         if let focus = screen.focused(), let pid = focus.pid {
             // Safari's page content lives in another process, but its window belongs to Safari.
             guard pid == target.processIdentifier || focus.child(kAXWindowAttribute)?.pid == target.processIdentifier else {
@@ -307,7 +318,7 @@ final class Actions {
     ]
 
     static func keyCode(_ combo: String) throws -> (Int, CGEventFlags) {
-        let parts = combo.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        let parts = combo.lowercased().split(separator: "+", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
         guard let last = parts.last, let code = keys[last] else { throw Failure("Unknown key \(combo).") }
         var flags: CGEventFlags = []
         for part in parts.dropLast() {

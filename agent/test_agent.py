@@ -57,7 +57,7 @@ async def test_once_mode():
     await s.agent.act("type_text", {"text": "hi"})
     assert s.ran == ["type_text"] and len(s.questions) == 1
     # Approved as "save a note": pressing Enter must still be refused.
-    assert "enter" in await refused(s.agent.act("press_key", {"key": "cmd+Enter"}))
+    assert "enter" in await refused(s.agent.act("press_key", {"key": "cmd+enter"}))
     assert "not in the approved plan" in await refused(s.agent.act("open_app", {"app": "Notion"}))
     assert s.ran == ["type_text"]
 
@@ -82,11 +82,25 @@ async def test_risky_mode():
     s = Swift("risky", [YES, NO, {"rejected": True}])
     await s.agent.act("type_text", {"text": "a\nb"})
     assert not s.questions
-    await s.agent.act("press_key", {"key": "return"})
+    await s.agent.act("press_key", {"key": "enter"})
     assert s.questions == ["Discord에서 Enter 누르기. 진행할까?"]
-    assert "제목은 바꿔" in await refused(s.agent.act("press_key", {"key": "return"}))
+    assert "제목은 바꿔" in await refused(s.agent.act("press_key", {"key": "enter"}))
     assert "rejected" in await refused(s.agent.act("open_app", {"app": "Notion"}))
     assert s.ran == ["type_text", "press_key"]
+
+
+async def test_focus_moved_while_asking():
+    s = Swift("risky", [YES], element={"role": "AXTextArea", "label": "메모"})
+    real = s.receive
+
+    def receive(m):
+        real(m)
+        if m["type"] == "approve":
+            s.element = {"role": "AXTextArea", "label": "메시지"}
+
+    s.agent.emit = receive
+    assert "changed" in await refused(s.agent.act("press_key", {"key": "enter"}))
+    assert s.ran == []
 
 
 async def test_every_mode():
@@ -134,7 +148,13 @@ async def test_stop_and_new_ask():
 
 def test_risks():
     button = lambda label: {"element": {"role": "AXButton", "label": label}}
-    kind = lambda *a: [k for k, _ in A.risks(*a)]
+    text = {"element": {"role": "AXTextArea", "label": ""}}
+
+    def kind(name, args, info):
+        if name == "press_key":
+            args = {**args, "key": A.canonical_key(args["key"])}
+        return [k for k, _ in A.risks(name, args, info)]
+
     for label in ("전송", "메시지 보내기", "Send", "Delete file", "게시하기", "결제"):
         assert kind("click", {}, button(label)) == ["button"], label
     assert kind("click", {}, button("설정")) == [] and kind("click", {"risky": True}, button("설정")) == ["button"]
@@ -146,6 +166,18 @@ def test_risks():
     for key in ("delete", "cmd+Backspace", "forward_delete"):
         assert kind("press_key", {"key": key}, {}) == ["delete"], key
     assert kind("press_key", {"key": "space"}, button("전송")) == ["button"]
+    assert kind("press_key", {"key": "space"}, {}) == ["coordinate_click"] and kind("press_key", {"key": "space"}, text) == []
+    for key in ("cmd+q", "cmd+s", "cmd+shift+d", "ctrl+c", "ctrl+d", "ctrl+up", "cmd+space"):
+        assert kind("press_key", {"key": key}, text) == ["key"], key
+    for key in ("tab", "escape", "down", "shift+left", "shift+cmd+Z", "cmd+shift+z"):
+        assert kind("press_key", {"key": key}, {}) == [], key
+    assert kind("press_key", {"key": "e"}, {}) == ["key"] and kind("press_key", {"key": "e"}, text) == []
+    for bad in ("enter+", "cmd++enter", "+enter", "", "fn+a", "enter+a", "hyper+x"):
+        try:
+            A.canonical_key(bad)
+        except A.Refused:
+            continue
+        raise AssertionError(bad)
     assert kind("press_key", {"key": "cmd+a"}, {}) == []
     assert kind("press_key", {"key": "cmd+v"}, {"terminal": True}) == ["terminal_newline"]
     for newline in "\n\r\u2028":
