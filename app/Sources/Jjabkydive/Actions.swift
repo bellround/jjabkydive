@@ -164,11 +164,7 @@ final class Actions {
         case "type_text":
             try requireFocus(secureAllowed: false)
             try paste(args["text"] as? String ?? "", task)
-        case "press_key":
-            let combo = args["key"] as? String ?? ""
-            let (code, flags) = try Self.keyCode(combo)
-            try requireFocus(secureAllowed: [kVK_Tab, kVK_Return, kVK_Escape].contains(code))
-            try typingLatin([(code, flags)]) { try key(code, flags, task) }
+        case "press_key": try pressKeys([args["key"] as? String ?? ""], task)
         case "press_keys": try pressKeys(args["keys"] as? [String] ?? [], task)
         case "scroll": try scroll(args, task)
         case "open_app": note = try open(args["app"] as? String ?? "", task)
@@ -191,11 +187,9 @@ final class Actions {
 
     /// Many keys in one go. Every one is checked, since earlier ones may have moved the focus or the user may step in.
     private func pressKeys(_ combos: [String], _ task: Int) throws {
+        guard !combos.isEmpty else { throw Failure("No keys given.") }
         let codes = try combos.map(Self.keyCode)
-        let harmless = [kVK_Tab, kVK_Return, kVK_Escape]
-        guard let first = codes.first else { throw Failure("No keys given.") }
-        try requireFocus(secureAllowed: harmless.contains(first.0))
-        try typingLatin(codes) { try press(codes, harmless, task) }
+        try typingLatin(codes) { try press(codes, task) }
     }
 
     /// With Korean input on, the key "a" would type "ㅁ". Switches to a Latin layout for plain letters, then back.
@@ -220,16 +214,17 @@ final class Actions {
         try body()
     }
 
-    private func press(_ codes: [(Int, CGEventFlags)], _ harmless: [Int], _ task: Int) throws {
+    /// The checks come right before each key, after any waiting is over.
+    private func press(_ codes: [(Int, CGEventFlags)], _ task: Int) throws {
         for (index, (code, flags)) in codes.enumerated() {
-            if index > 0 {
-                Thread.sleep(forTimeInterval: 0.04)
-                guard !safety.needsLook else { throw Failure("The user stepped in after \(index) keys. Look again first.") }
-                do {
-                    try requireFront()
-                    try requireOwnFocus(secureAllowed: harmless.contains(code))
-                } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
-            }
+            if index > 0 { Thread.sleep(forTimeInterval: 0.04) }
+            let harmless = [kVK_Tab, kVK_Return, kVK_Escape].contains(code)
+            do {
+                guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+                try requireFront()
+                // The first key goes where the approval check looked; later ones may follow the focus inside the app.
+                try index == 0 ? requireFocus(secureAllowed: harmless) : requireOwnFocus(secureAllowed: harmless)
+            } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
             try key(code, flags, task)
         }
     }
