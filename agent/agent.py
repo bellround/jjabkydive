@@ -415,7 +415,8 @@ class Agent:
             tool("type_text", "Paste text into the focused field. Never submits.",
                  schema(["text"], text=string, **risky))(wrap(lambda a: self.act("type_text", check_text(a)))),
             tool("press_key", "Press a key or combo: enter, tab, escape, space, delete, up, down, left, right, home, end, "
-                 "page_up, page_down, or one letter/digit, with cmd/ctrl/alt/shift, e.g. cmd+a.",
+                 "page_up, page_down, or one letter/digit, with cmd/ctrl/alt/shift, e.g. cmd+a. "
+                 "To move the cursor to the start or end of a line use cmd+left or cmd+right; home and end only scroll.",
                  schema(["key"], key=string, **risky))(wrap(lambda a: self.act("press_key", {**a, "key": canonical_key(a["key"])}))),
             tool("press_keys", "Press several keys in order, quickly, in one call. Same names as press_key, up to 60.",
                  schema(["keys"], keys={"type": "array", "items": string, "minItems": 1, "maxItems": 60}, **then, **risky),

@@ -85,6 +85,7 @@ final class Actions {
 
     /// Points at something without touching the app.
     private func show(_ args: [String: Any], _ task: Int) throws {
+        try waitForSystemDialog(task)
         guard Self.frontmost() == (try screen.requireTarget().processIdentifier) else {
             throw Failure("The user is in another app now, so the circle would be in the wrong place.")
         }
@@ -145,7 +146,7 @@ final class Actions {
             try check(task)
             Thread.sleep(forTimeInterval: 0.1)
         }
-        try check(task)
+        try waitForSystemDialog(task)
         guard !safety.needsLook else { throw Failure("The user stepped in, so the screen may have changed. Call look first.") }
 
         // 2. The chat window must not catch what is meant for the app.
@@ -167,7 +168,7 @@ final class Actions {
             let combo = args["key"] as? String ?? ""
             let (code, flags) = try Self.keyCode(combo)
             try requireFocus(secureAllowed: [kVK_Tab, kVK_Return, kVK_Escape].contains(code))
-            try key(code, flags, task)
+            try typingLatin([(code, flags)]) { try key(code, flags, task) }
         case "press_keys": try pressKeys(args["keys"] as? [String] ?? [], task)
         case "scroll": try scroll(args, task)
         case "open_app": note = try open(args["app"] as? String ?? "", task)
@@ -194,6 +195,32 @@ final class Actions {
         let harmless = [kVK_Tab, kVK_Return, kVK_Escape]
         guard let first = codes.first else { throw Failure("No keys given.") }
         try requireFocus(secureAllowed: harmless.contains(first.0))
+        try typingLatin(codes) { try press(codes, harmless, task) }
+    }
+
+    /// With Korean input on, the key "a" would type "ㅁ". Switches to a Latin layout for plain letters, then back.
+    private func typingLatin(_ codes: [(Int, CGEventFlags)], _ body: () throws -> Void) throws {
+        let special = [kVK_Tab, kVK_Return, kVK_Escape, kVK_Space, kVK_Delete, kVK_ForwardDelete, kVK_UpArrow, kVK_DownArrow,
+                       kVK_LeftArrow, kVK_RightArrow, kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown]
+        guard codes.contains(where: { !special.contains($0.0) && $0.1.isDisjoint(with: [.maskCommand, .maskControl]) }) else { return try body() }
+        let before: TISInputSource? = DispatchQueue.main.sync {
+            guard let now = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+                  let latin = TISGetInputSourceProperty(now, kTISPropertyInputSourceIsASCIICapable),
+                  !CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(latin).takeUnretainedValue()),
+                  let plain = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+                  TISSelectInputSource(plain) == noErr else { return nil }
+            return now
+        }
+        guard let before else { return try body() }
+        Thread.sleep(forTimeInterval: 0.15)  // the switch reaches the app in front a little later
+        defer {
+            Thread.sleep(forTimeInterval: 0.15)
+            _ = DispatchQueue.main.sync { TISSelectInputSource(before) }
+        }
+        try body()
+    }
+
+    private func press(_ codes: [(Int, CGEventFlags)], _ harmless: [Int], _ task: Int) throws {
         for (index, (code, flags)) in codes.enumerated() {
             if index > 0 {
                 Thread.sleep(forTimeInterval: 0.04)
@@ -209,6 +236,17 @@ final class Actions {
 
     private func check(_ task: Int) throws {
         guard safety.allows(task) else { throw Failure("The user stopped this task.") }
+    }
+
+    /// macOS sometimes asks again whether we may record the screen. That is not the user leaving the app.
+    private func waitForSystemDialog(_ task: Int) throws {
+        for _ in 0..<600 {
+            try check(task)
+            let front = DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+            guard front == "com.apple.UserNotificationCenter" else { return }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw Failure("macOS is showing a dialog. Ask the user to answer it and say continue.")
     }
 
     private func requireFront() throws {
