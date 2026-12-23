@@ -42,6 +42,7 @@ final class Actions {
     let screen = Screen()
     let safety = Safety()
     private var seenFocus: Node?  // what the approval check was told about the keyboard focus
+    private var frontOnly: Set<String> = []  // apps that do not report the keyboard focus in the background, such as Teams
     private var clicked: AXUIElement?  // the last element clicked by id
     private var describedAway = false  // whether the approval check knew that newlines would be typed as keys
     private var focusChanges = 0  // tells two elements with the same name apart
@@ -185,10 +186,7 @@ final class Actions {
         let away = isAway
         if !away {
             // 2. The chat window must not catch what is meant for the app.
-            if DispatchQueue.main.sync(execute: chatIsKey) {
-                DispatchQueue.main.sync(execute: releaseFocus)
-                Thread.sleep(forTimeInterval: 0.05)
-            }
+            freeKeyboard()
 
             // 3. Right app in front?
             let alive = screen.target.map { !$0.isTerminated } ?? false
@@ -198,7 +196,17 @@ final class Actions {
         // 4 and 5. Per tool.
         var note = "Done."
         switch tool {
-        case "click": try click(args, away, task)
+        case "click":
+            do { try click(args, away, task) } catch let failure as Failure {
+                // Without asking Claude again, which takes seconds. With approvals on, coming to the front is asked first instead.
+                guard failure.text == Self.needsFront.text, args["visit"] as? Bool == true, args["element"] != nil,
+                      let bundle = screen.target?.bundleIdentifier else { throw failure }
+                note = try open(bundle, front: true, task) + " It is in front for a short visit, and this is done."
+                freeKeyboard()
+                guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+                try requireFront()
+                try click(args, false, task)
+            }
         case "type_text":
             returnClipboard()  // may wait, so before the checks
             try requireFocus(secureAllowed: false, away)
@@ -289,6 +297,12 @@ final class Actions {
             } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
             try key(code, flags, task)
         }
+    }
+
+    private func freeKeyboard() {
+        guard DispatchQueue.main.sync(execute: chatIsKey) else { return }
+        DispatchQueue.main.sync(execute: releaseFocus)
+        Thread.sleep(forTimeInterval: 0.05)
     }
 
     func check(_ task: Int) throws {
@@ -535,10 +549,15 @@ final class Actions {
             }
             if away {
                 guard !double, Screen.editable.contains(node.role) else { throw Self.needsFront }
+                let bundle = try screen.requireTarget().bundleIdentifier ?? ""
+                guard !frontOnly.contains(bundle) else { throw Self.needsFront }
                 try check(task)
                 AXUIElementSetAttributeValue(node.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 for _ in 0..<10 where !isOnClicked(focusNode(try screen.requireTarget())?.element) { Thread.sleep(forTimeInterval: 0.05) }
-                guard isOnClicked(focusNode(try screen.requireTarget())?.element) else { throw Self.needsFront }
+                guard isOnClicked(focusNode(try screen.requireTarget())?.element) else {
+                    if focusNode(try screen.requireTarget()) == nil { frontOnly.insert(bundle) }  // it never tells, so do not wait for it again
+                    throw Self.needsFront
+                }
                 let end = (node.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
                 if !node.element.isSecure { try? select(CFRange(location: end, length: 0), in: node.element) }
                 return

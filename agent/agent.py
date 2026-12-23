@@ -38,7 +38,9 @@ Answer in the user's language, briefly, in plain text without markdown headings 
 Seeing:
 - `look` returns the target window as text. Every element starts with its id. Prefer it.
 - `screenshot` costs much more of the user's quota. Use it only when the text is not enough (canvas apps, images, layout).
-- Only look when the request needs the screen.
+- Only look when the request needs the screen. When it is about another app or a person to write to, start with open_app and do not \
+read the current window first. A short message such as "보내줘" goes to the person you and the \
+user were last talking about. If there is none, never guess who: ask.
 
 Finding something:
 - For facts that are not on the screen, start with WebSearch. It needs no browser. If the results do not contain the answer itself, \
@@ -526,7 +528,7 @@ class Agent:
                      "press_keys": f"{app}에서 키 누르는 중",
                      "scroll": f"{app}에서 스크롤 중", "open_app": f"{app} 여는 중"}[name])
         try:
-            answer = await self.call(name, args)
+            answer = await self.call(name, {**args, "visit": self.mode == "never"} if name == "click" else args)
         except Refused as e:
             self.record("why", str(e))  # not shown in the record window; for finding out what to improve
             self.record("failed", summary(name, args, info, done=False) + " (끝까지 못 함)")  # some of the keys may have gone through
