@@ -754,12 +754,10 @@ final class Actions {
         screen.target = app
     }
 
-    /// Coming to the front while the user is in another app: never to another desktop, and never while they type or click.
+    /// Coming to the front while the user is in another app: only for what the background cannot do, and never while they type or click.
     private func prepareVisit(_ bundle: String, _ task: Int) throws {
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let here = Set(windows.filter { $0[kCGWindowLayer as String] as? Int == 0 }.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first(where: { here.contains($0.processIdentifier) }) else {
-            throw Failure("It has no window on the desktop the user is on, so it stays in the background. Tell them to put its window on this desktop.")
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first(where: \.isFinishedLaunching) else {
+            throw Failure("It is not running yet. Open it without front first.")
         }
         for _ in 0..<100 {
             try check(task)
@@ -775,6 +773,11 @@ final class Actions {
             Thread.sleep(forTimeInterval: 0.1)
         }
         throw Failure("The user is typing all the time, or a password is being entered. Tell them what is left.")
+    }
+
+    private static func hasWindowHere(_ pid: pid_t) -> Bool {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.contains { $0[kCGWindowLayer as String] as? Int == 0 && $0[kCGWindowOwnerPID as String] as? pid_t == pid }
     }
 
     /// On the main thread, when the task is over. Not if the user has gone somewhere else by themselves.
@@ -812,7 +815,10 @@ final class Actions {
             }
             if let found, found.bundleIdentifier == app.bundle {
                 try setTarget(found, task)
+                // Its window may be on another desktop, and macOS slides there first.
+                for _ in 0..<20 where front && !Self.hasWindowHere(found.processIdentifier) { Thread.sleep(forTimeInterval: 0.1) }
                 Thread.sleep(forTimeInterval: 0.5)
+                try check(task)
                 return "\(app.name) is now the target."
             }
         }
