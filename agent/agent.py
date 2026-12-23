@@ -18,6 +18,7 @@ from claude_agent_sdk import (
     RateLimitEvent,
     ResultMessage,
     StreamEvent,
+    SystemMessage,
     create_sdk_mcp_server,
     tool,
 )
@@ -31,7 +32,7 @@ You see and operate the app the user is looking at, through the screen tools onl
 Answer in the user's language, briefly, in plain text without markdown headings or tables.
 
 Seeing:
-- `look` returns the target window as text. Elements have ids like 12:7 (screen version 12, element 7). Prefer it.
+- `look` returns the target window as text. Every element starts with its id. Prefer it.
 - `screenshot` costs much more of the user's quota. Use it only when the text is not enough (canvas apps, images, layout).
 - Only look when the request needs the screen.
 
@@ -48,7 +49,8 @@ screen, and answer in one short sentence. Do not click it for them.
 Acting:
 - The point of this app is working in place. When asked to write, draft, fill in or change something, do it in the target app, \
 not in the chat. A draft means: type it there and do not submit.
-- Every action returns the new screen. Ids and coordinates from before the action no longer work.
+- Every action returns what changed on the screen. Whatever is not mentioned is still there with the same id, so do not \
+look again after an action. Ids listed as gone and coordinates from before the action no longer work.
 - If a tool says the user intervened or the screen is stale, call `look` again and re-check before going on.
 - Prefer clicking elements by id over coordinates. To replace the text of a field, click it, press cmd+a, then type.
 - type_text pastes text and never submits. Submitting needs press_key or a click.
@@ -56,7 +58,13 @@ not in the chat. A draft means: type it there and do not submit.
 - When a tool is refused, follow what the refusal says. Never look for another way to get the same effect.
 - Never type into password fields. Ask the user to do it.
 
-Being fast (games, canvas apps, repeated steps). Every tool call costs the user a second and part of their quota, so make few:
+Being fast. Every tool call costs the user a second and part of their quota, so make few:
+- Use `steps` whenever you already know more than one thing to do on this screen: a whole form (fields, checkboxes and the final \
+button), several items of a list, click plus type. Leave for the next call only what is not on the screen yet, such as the items of \
+a menu that still has to open. When items leave a list as you go (archive, delete), do them from the bottom up in one call, so the \
+others keep their ids. To add at the end of a field: a step with element and keys ["cmd+down"], then a step with only text.
+
+Games and canvas apps, where you work from pictures:
 - Send all keys you already know in one press_keys call, e.g. ["left","left","up","space"], instead of one call per key. \
 Commit to the whole move, rotation and final drop included; do not stop halfway to check it.
 - Take one screenshot of the window, then one of only the part that matters (version, x, y, width, height). After that, pass \
@@ -227,6 +235,58 @@ def describe(name: str, args: dict, info: dict) -> str:
     return f"{app}에서 스크롤하기"
 
 
+FOCUS = re.compile(r" focused(?=( disabled)?$)")
+
+
+def changes(before: str | None, now: str) -> str:
+    """The new screen as the lines that differ from what Claude has seen, or all of it when that is not much longer."""
+    if before is None:
+        return now
+    old, new = ({(m[1] if (m := re.match(r"(\d+) ", line)) else line): line for line in text.split("\n")} for text in (before, now))
+    focused = any(FOCUS.search(line) for line in new.values())
+    out, gap = [], False
+    for key, line in new.items():
+        was = old.get(key)
+        # Losing the focus goes without saying when something else has it.
+        if line == was or (was and focused and FOCUS.sub("", was) == line):
+            gap = True
+            continue
+        if gap and out:
+            out.append("...")
+        gap = False
+        out.append(changed_part(was, line) if was else line)
+    gone = sorted(int(key) for key in old.keys() - new.keys() if key.isdigit())
+    if gone:
+        out.append("gone: " + ranges(gone))
+    text = "Changed on the screen:\n" + "\n".join(out) if out else "Nothing on the screen changed."
+    return text if len(text) < len(now) * 0.7 else now
+
+
+def changed_part(was: str, line: str, around: int = 40) -> str:
+    """A long document in one line, cut down to where it differs."""
+    state = m[0] if (m := FOCUS.search(line)) else ""
+    was, text = FOCUS.sub("", was), FOCUS.sub("", line)
+    head, mark, value = text.partition(' value="')
+    if not mark or not was.startswith(head + mark):
+        return line
+    start = len(os.path.commonprefix([was, text]))
+    end = len(text) - len(os.path.commonprefix([was[start:][::-1], text[start:][::-1]]))
+    start, end = max(start - around, len(head + mark)), min(end + around, len(text))
+    if end - start > len(value) - 100:
+        return line
+    return f"{head} value, only the part that changed: …{text[start:end]}…{state}"
+
+
+def ranges(numbers: list[int]) -> str:
+    runs = []
+    for n in numbers:
+        if runs and runs[-1][1] == n - 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
 @dataclass
 class Plan:
     apps: dict[str, str]  # bundle id -> name
@@ -283,6 +343,8 @@ class Agent:
     client: ClaudeSDKClient | None = None
     model: str = ""
     running: asyncio.Task | None = None
+    region: bool = False  # whether the last screenshot was only a part
+    seen: str | None = None  # the window text Claude knows, which changes are measured against
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one tool at a time
 
     # --- requests to Swift ---
@@ -322,7 +384,11 @@ class Agent:
     async def read(self, name: str, args: dict | None = None) -> dict:
         async with self.lock:
             self.status("화면 보는 중" if name == "look" else "화면 찍는 중")
-            return await self.call(name, args or {})
+            answer = await self.call(name, args or {})
+            self.region = bool(args) if name == "screenshot" else self.region
+            if "screen" in answer:
+                self.seen = answer["text"] = answer["screen"]
+            return answer
 
     async def show(self, args: dict) -> dict:
         async with self.lock:
@@ -331,17 +397,67 @@ class Agent:
 
     async def act(self, name: str, args: dict) -> dict:
         async with self.lock:
-            info = (await self.call("describe", {"tool": name, **args}))["info"]
-            if decide(self.mode, self.plan, name, args, info):
-                await self.ask_user(describe(name, args, info) + ("진행할까?" if name == "type_text" else ". 진행할까?"))
-                # The answer may take a while. Only what the user was shown may run.
-                if (await self.call("describe", {"tool": name, **args}))["info"] != info:
-                    raise Refused("The screen changed while the user was deciding. Call look and start again.")
-            app = clean(info["app"]["name"])
-            self.status({"click": f"{app}에서 클릭 중", "type_text": f"{app}에 입력 중", "press_key": f"{app}에서 키 누르는 중",
-                         "press_keys": f"{app}에서 키 누르는 중",
-                         "scroll": f"{app}에서 스크롤 중", "open_app": f"{app} 여는 중"}[name])
-            return await self.call(name, args)
+            _, answer = await self.checked(name, args)
+            if "screen" in answer:
+                answer["text"] += "\n" + self.news(answer["screen"])
+            if answer.get("image") and not self.region:
+                answer["text"] += "\nThis is the whole window, which is slow and expensive. Next, call screenshot with only the region that matters."
+            return answer
+
+    def news(self, screen: str) -> str:
+        before, self.seen = self.seen, screen
+        return changes(before, screen)
+
+    async def checked(self, name: str, args: dict, typing_into: dict | None = None) -> tuple[dict, dict]:
+        """The only way to act. Returns what it was done to and the answer."""
+        info = (await self.call("describe", {"tool": name, **args}))["info"]
+        if typing_into and typing_into.get("role") in TEXT_ROLES:
+            def elsewhere():
+                focus = info.get("element") or {}
+                return any(focus.get(k) != typing_into.get(k) for k in ("role", "label"))
+
+            for _ in range(5):  # web pages move the focus a moment after the click
+                if not elsewhere():
+                    break
+                await asyncio.sleep(0.15)
+                info = (await self.call("describe", {"tool": name, **args}))["info"]
+            if elsewhere():
+                raise Refused("The click did not put the cursor in that field, so nothing was typed.")
+        if decide(self.mode, self.plan, name, args, info):
+            await self.ask_user(describe(name, args, info) + ("진행할까?" if name == "type_text" else ". 진행할까?"))
+            # The answer may take a while. Only what the user was shown may run.
+            if (await self.call("describe", {"tool": name, **args}))["info"] != info:
+                raise Refused("The screen changed while the user was deciding. Call look and start again.")
+        app = clean(info["app"]["name"])
+        self.status({"click": f"{app}에서 클릭 중", "type_text": f"{app}에 입력 중", "press_key": f"{app}에서 키 누르는 중",
+                     "press_keys": f"{app}에서 키 누르는 중",
+                     "scroll": f"{app}에서 스크롤 중", "open_app": f"{app} 여는 중"}[name])
+        return info, await self.call(name, args)
+
+    async def steps(self, args: dict) -> dict:
+        """Several actions in one call. Each one passes the same checks as when it is called alone."""
+        plan = [check_step(step) for step in args["steps"]]
+        if not 1 <= len(plan) <= 30:
+            raise Refused("Give 1 to 30 steps.")
+        async with self.lock:
+            screen, answer = None, {}
+            for number, parts in enumerate(plan, 1):
+                field = None
+                for i, (name, part) in enumerate(parts):
+                    last = i == len(parts) - 1
+                    then = "nothing" if not last else args.get("then", "text") if number == len(plan) else "text"
+                    try:
+                        info, answer = await self.checked(name, {**part, "then": then}, field if name != "click" else None)
+                    except Refused as e:
+                        if self.stopped:
+                            raise
+                        known = self.news(screen) if screen else "Call look before going on."
+                        raise Refused(f"Stopped at step {number} of {len(plan)} ({name}); the ones before it are done. {e}\n{known}") from None
+                    field = info.get("element") if name == "click" else field
+                    screen = answer.get("screen")
+            if screen:
+                answer["text"] += "\n" + self.news(screen)
+            return answer
 
     async def propose(self, args: dict) -> dict:
         async with self.lock:
@@ -406,11 +522,11 @@ class Agent:
                  "The whole window is expensive, a small region is cheap.",
                  schema(version=number, x=number, y=number, width=number, height=number))(wrap(lambda a: self.read("screenshot", check_region(a)))),
             tool("show", "Draw a circle on the user's screen around an element, or around a point of a screenshot. Does not click.",
-                 schema(element={**string, "description": "id such as 12:7"}, version={**number, "description": "screenshot version"},
+                 schema(element={**string, "description": "id such as 127"}, version={**number, "description": "screenshot version"},
                         x=number, y=number, label={**string, "description": "a few words, in the user's language"},
                         ))(wrap(lambda a: self.show(check_click(a)))),
             tool("click", "Click an element by id, or a point of a screenshot by its version and pixel x, y.",
-                 schema(element={**string, "description": "id such as 12:7"}, version={**number, "description": "screenshot version"},
+                 schema(element={**string, "description": "id such as 127"}, version={**number, "description": "screenshot version"},
                         x=number, y=number, double=boolean, **then, **risky))(wrap(lambda a: self.act("click", check_click(a)))),
             tool("type_text", "Paste text into the focused field. Never submits.",
                  schema(["text"], text=string, **risky))(wrap(lambda a: self.act("type_text", check_text(a)))),
@@ -421,6 +537,11 @@ class Agent:
             tool("press_keys", "Press several keys in order, quickly, in one call. Same names as press_key, up to 60.",
                  schema(["keys"], keys={"type": "array", "items": string, "minItems": 1, "maxItems": 60}, **then, **risky),
                  )(wrap(lambda a: self.act("press_keys", check_keys(a)))),
+            tool("steps", "Do several clicks, texts and keys in one call. Each step: click `element` (if given), then type `text`, then press "
+                 "`keys`. Stops at the first step that does not work. Up to 30.",
+                 schema(["steps"], steps={"type": "array", "minItems": 1, "maxItems": 30, "items": schema(
+                     element=string, text=string, replace={**boolean, "description": "replace what is in the field instead of adding to it"},
+                     keys={"type": "array", "items": string}, **risky)}, **then))(wrap(self.steps)),
             tool("scroll", "Scroll the target window.",
                  schema(["direction"], direction={"type": "string", "enum": ["up", "down", "left", "right"]},
                         amount={**number, "description": "lines, default 10"},
@@ -463,7 +584,7 @@ class Agent:
 
     async def answer(self, msg: dict) -> None:
         task = msg["task"]
-        said = False
+        said, self.seen, self.region = False, None, False
         try:
             await self.connect(msg.get("model") or "sonnet")
             if self.stopped:
@@ -481,6 +602,8 @@ class Agent:
                     elif event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta":
                         said = True
                         self.emit({"type": "delta", "task": task, "text": event["delta"]["text"]})
+                elif isinstance(m, SystemMessage) and m.subtype == "compact_boundary":
+                    self.seen = None  # the summary may have lost the screen
                 elif isinstance(m, RateLimitEvent):
                     if m.rate_limit_info.status == "rejected":
                         raise RuntimeError("Claude 요금제 한도를 다 썼어. 한도가 초기화되면 다시 시도해줘.")
@@ -586,6 +709,25 @@ def check_keys(args: dict) -> dict:
     if not 1 <= len(keys) <= 60:
         raise Refused("Give 1 to 60 keys.")
     return {**args, "keys": [canonical_key(k) for k in keys]}
+
+
+def check_step(step: dict) -> list[tuple[str, dict]]:
+    """One step as single actions: click, replace the text, type, press keys."""
+    risky = {"risky": True} if step.get("risky") else {}
+    parts = []
+    if "element" in step:
+        parts.append(("click", {"element": step["element"], **risky}))
+    if step.get("replace"):
+        if "element" not in step or "text" not in step:
+            raise Refused("replace needs element and text.")
+        parts.append(("press_key", {"key": "cmd+a"}))
+    if "text" in step:
+        parts.append(("type_text", check_text({"text": step["text"], **risky})))
+    if "keys" in step:
+        parts.append(("press_keys", check_keys({"keys": step["keys"], **risky})))
+    if not parts:
+        raise Refused("A step needs element, text or keys.")
+    return parts
 
 
 def check_click(args: dict) -> dict:

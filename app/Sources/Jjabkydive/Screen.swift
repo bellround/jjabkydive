@@ -34,38 +34,68 @@ struct ShotMap: Equatable {
     }
 }
 
-/// Screen versions. Reading adds one; acting, changing target or the user stepping in drops them all.
-struct Versions<Element> {
-    enum Snapshot { case tree([Int: Element]), shot(ShotMap) }
-    private var live: [Int: Snapshot] = [:]
-    private var last = 0
-    static var stale: Failure { Failure("That screen version is out of date. Call look again and use the new ids.") }
+/// What Claude may still refer to. Reading adds to it; acting, changing target or the user stepping in drops it all.
+/// Numbers are never reused. Elements that a reading after an action finds unchanged get their old number back.
+struct Versions<Element: Hashable> {
+    private var elements: [Int: Element] = [:], shots: [Int: ShotMap] = [:]
+    private var known: [(id: Int, element: Element)] = []  // the last whole reading, in order
+    private var lastElement = 0, lastShot = 0
+    static var stale: Failure { Failure("That is out of date. Call look again and use the new ids.") }
 
-    mutating func add(_ make: (Int) -> Snapshot) -> Int {
-        last += 1
-        live[last] = make(last)
-        return last
+    /// Returns one id per element. `whole` is false for a reading of only a part of the window.
+    mutating func add(_ now: [Element], whole: Bool = true) -> [Int] {
+        let places = whole ? Dictionary(known.enumerated().map { ($1.element, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
+        // A reused list row can keep its button while the text next to it becomes another item, so the surroundings must match too.
+        // ponytail: 3 lines each way; a longer row whose far end alone changed keeps its ids
+        func unchanged(_ i: Int, _ place: Int) -> Bool {
+            (-3...3).allSatisfy { d in
+                let old = known.indices.contains(place + d) ? known[place + d].element : nil
+                return old == (now.indices.contains(i + d) ? now[i + d] : nil)
+            }
+        }
+        let ids = now.indices.map { i -> Int in
+            if let place = places[now[i]], unchanged(i, place) { return known[place].id }
+            lastElement += 1
+            return lastElement
+        }
+        for (id, element) in zip(ids, now) { elements[id] = element }
+        if whole { known = zip(ids, now).map { ($0, $1) } }
+        return ids
     }
 
-    mutating func invalidate() { live.removeAll() }
+    mutating func add(_ map: ShotMap) -> Int {
+        lastShot += 1
+        shots[lastShot] = map
+        return lastShot
+    }
+
+    /// After an action nothing is usable until the next reading confirms it.
+    mutating func invalidate() {
+        elements.removeAll()
+        shots.removeAll()
+    }
+
+    /// Also gives every element a new number at the next reading.
+    mutating func forget() {
+        invalidate()
+        known = []
+    }
 
     func element(_ id: String) throws -> Element {
-        let parts = id.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 2 else { throw Failure("Element ids look like 12:7.") }
-        guard case .tree(let elements)? = live[parts[0]] else { throw Self.stale }
-        guard let element = elements[parts[1]] else { throw Failure("No element \(id).") }
+        guard let number = Int(id) else { throw Failure("Element ids are numbers such as 127.") }
+        guard let element = elements[number] else { throw Self.stale }
         return element
     }
 
     func shot(_ version: Int) throws -> ShotMap {
-        guard case .shot(let map)? = live[version] else { throw Self.stale }
+        guard let map = shots[version] else { throw Self.stale }
         return map
     }
 }
 
 // MARK: - Accessibility
 
-struct Node { let element: AXUIElement, role: String, label: String }
+struct Node: Hashable { let element: AXUIElement, role: String, label: String }
 
 extension AXUIElement {
     static func app(_ pid: pid_t) -> AXUIElement {
@@ -153,6 +183,12 @@ final class Screen {
         pictures.removeAll()
     }
 
+    /// For when something else than our own action may have changed the screen.
+    func forget() {
+        versions.forget()
+        pictures.removeAll()
+    }
+
     func requireTarget() throws -> NSRunningApplication {
         guard AXIsProcessTrusted() else {
             throw Failure("Accessibility permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Jjabkydive를 켜줘.")
@@ -207,7 +243,7 @@ final class Screen {
         wake(target)
         let window = try self.window()
         let bounds = window.frame ?? .infinite
-        var nodes: [Int: Node] = [:], lines: [String] = [], size = 0, visited = 0, cut = false
+        var nodes: [Node] = [], lines: [String] = [], size = 0, visited = 0, cut = false
         let deadline = Date().addingTimeInterval(4)
         let attributes = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
                           kAXFocusedAttribute, kAXEnabledAttribute] as CFArray
@@ -229,7 +265,7 @@ final class Screen {
             let wanted = marks.map { Self.marked(frame, by: $0) } ?? true
             if wanted, Self.named.contains(role) || Self.editable.contains(role) || Self.other.contains(role), !(insideNamed && isText) {
                 let label = element.label
-                var line = role.dropFirst(2).lowercased()
+                var line = isText ? "text" : role.dropFirst(2).lowercased()
                 if !label.isEmpty { line += " \"\(Self.short(label, isText ? 600 : 160))\"" }
                 if Self.editable.contains(role) {
                     if element.isSecure { line += " (password, hidden)" }
@@ -239,11 +275,10 @@ final class Screen {
                 }
                 if values[4] as? Bool == true { line += " focused" }
                 if values[5] as? Bool == false { line += " disabled" }
-                let silent = label.isEmpty && ["AXImage", "AXStaticText", "AXHeading", "AXCell", "AXRow"].contains(role)
+                let silent = label.allSatisfy(\.isWhitespace) && ["AXImage", "AXStaticText", "AXHeading", "AXCell", "AXRow"].contains(role)
                 if !silent {
-                    let id = nodes.count + 1
-                    nodes[id] = Node(element: element, role: role, label: label)
-                    lines.append("\u{1}\(id) \(line)")
+                    nodes.append(Node(element: element, role: role, label: label))
+                    lines.append(line)
                     size += line.count + 8
                     if !["AXCell", "AXRow"].contains(role) { named = true }
                 }
@@ -257,9 +292,9 @@ final class Screen {
             visit(menu, 0, false)
         }
 
-        let version = versions.add { _ in .tree(nodes) }
-        var text = "app: \(target.localizedName ?? "?")\nwindow: \(Self.short(window.label, 200))\nscreen version: \(version)\n"
-        text += lines.map { $0.replacingOccurrences(of: "\u{1}", with: "\(version):") }.joined(separator: "\n")
+        let ids = versions.add(nodes, whole: marks == nil)
+        var text = "app: \(target.localizedName ?? "?")\nwindow: \(Self.short(window.label, 200))\n"
+        text += zip(ids, lines).map { "\($0) \($1)" }.joined(separator: "\n")
         if cut { text += "\n(cut: more on screen than fits; scroll or take a screenshot)" }
         if nodes.count < 5, marks == nil { text += "\n(This app exposes little text. A screenshot may help.)" }
         return text
@@ -291,7 +326,7 @@ final class Screen {
         guard let jpeg = NSBitmapImageRep(cgImage: shown).representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
             throw Failure("Could not encode the screenshot.")
         }
-        let version = versions.add { _ in .shot(map) }
+        let version = versions.add(map)
         pictures[version] = image
         return ("screenshot version: \(version), \(image.width)x\(image.height) pixels", jpeg.base64EncodedString())
     }

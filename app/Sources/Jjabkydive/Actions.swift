@@ -50,7 +50,7 @@ final class Actions {
             switch tool {
             case "look":
                 forgetAfterIntervention()
-                return ["ok": true, "text": try screen.look()]
+                return ["ok": true, "screen": try screen.look()]
             case "screenshot":
                 forgetAfterIntervention()
                 var part: (Int, CGRect)?
@@ -79,7 +79,7 @@ final class Actions {
 
     /// What was read before the user stepped in must not become usable again.
     private func forgetAfterIntervention() {
-        if safety.needsLook { screen.invalidate() }
+        if safety.needsLook { screen.forget() }
         safety.looked()
     }
 
@@ -181,7 +181,9 @@ final class Actions {
         case "screenshot":
             guard let shot = try? screen.screenshotAgain() else { return ["text": note + " The picture could not be taken; call screenshot."] }
             return ["text": note + "\n" + shot.text, "image": shot.jpeg]
-        default: return ["text": note + "\n" + ((try? screen.look()) ?? "The screen could not be read; call look.")]
+        default:
+            guard let seen = try? screen.look() else { return ["text": note + " The screen could not be read; call look."] }
+            return ["text": note, "screen": seen]
         }
     }
 

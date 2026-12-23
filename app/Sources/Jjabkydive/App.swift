@@ -148,7 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let current = task, mode = mode, model = model
         Actions.queue.async { [self] in
             actions.screen.target = target
-            actions.screen.invalidate()
+            actions.screen.forget()
             let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
             let circled = strokes.isEmpty ? nil : circled(strokes, on: drawnOn)
             DispatchQueue.main.async { [self] in
@@ -430,13 +430,16 @@ func selfCheck() {
         "finds what was circled, not the whole window")
 
     var versions = Versions<String>()
-    let tree = versions.add { _ in .tree([7: "button"]) }
-    let shot = versions.add { _ in .shot(retina) }
-    expect((try? versions.element("\(tree):7")) == "button", "look ids survive a screenshot")
+    let ids = versions.add(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+    let shot = versions.add(retina)
+    expect((try? versions.element("\(ids[6])")) == "g", "look ids survive a screenshot")
     versions.invalidate()
-    expect(fails { _ = try versions.element("\(tree):7") } && fails { _ = try versions.shot(shot) }, "acting drops old ids and coordinates")
-    let next = versions.add { _ in .tree([7: "other"]) }
-    expect(next > shot && fails { _ = try versions.element("\(tree):7") }, "old version numbers are never reused")
+    expect(fails { _ = try versions.element("\(ids[6])") } && fails { _ = try versions.shot(shot) }, "acting drops old ids and coordinates")
+    let after = versions.add(["X", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+    expect(Array(after[4...]) == Array(ids[4...]) && Set(after[..<4]).isDisjoint(with: ids) && (try? versions.element("\(ids[6])")) == "g"
+        && fails { _ = try versions.element("\(ids[1])") }, "unchanged elements keep their id, those next to a change do not")
+    versions.forget()
+    expect(Set(versions.add(["g", "h"])).isDisjoint(with: ids + after) && fails { _ = try versions.element("\(ids[6])") }, "after the user stepped in no old id returns")
 
     func picture(_ button: CGRect?, _ color: NSColor = .black) -> CGImage {
         let context = CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
