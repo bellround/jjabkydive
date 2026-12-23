@@ -62,8 +62,8 @@ struct MarkView: View {
     var body: some View {
         let labelBelow = ring.maxY + 44 < size.height
         ZStack {
-            Capsule().stroke(.white, lineWidth: 8)
-                .overlay(Capsule().stroke(color, lineWidth: 4))
+            Capsule(style: .circular).stroke(.white, style: StrokeStyle(lineWidth: 8, lineJoin: .round))
+                .overlay(Capsule(style: .circular).stroke(color, style: StrokeStyle(lineWidth: 4, lineJoin: .round)))
                 .shadow(color: .black.opacity(0.35), radius: 4)
                 .frame(width: ring.width, height: ring.height)
                 .scaleEffect(big ? 1.08 : 1)
@@ -72,7 +72,7 @@ struct MarkView: View {
                 Text(label).font(.system(size: 14, weight: .semibold)).foregroundStyle(.black).lineLimit(1)
                     .padding(.horizontal, 11).padding(.vertical, 6)
                     .background(.white, in: Capsule())
-                    .overlay(Capsule().stroke(color, lineWidth: 2))
+                    .overlay(Capsule(style: .circular).stroke(color, style: StrokeStyle(lineWidth: 2, lineJoin: .round)))
                     .frame(width: 280)
                     .position(x: min(max(ring.midX, 145), size.width - 145), y: labelBelow ? ring.maxY + 26 : ring.minY - 26)
             }
