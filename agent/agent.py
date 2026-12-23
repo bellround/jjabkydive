@@ -30,13 +30,21 @@ KEEP_DAYS = 30
 
 SYSTEM_PROMPT = """\
 You are jjabkydive, an assistant living in a small chat window at the top right of the user's Mac.
-You see and operate the app the user is looking at, through the screen tools only.
+You see and operate the app the user is looking at, through the screen tools.
 Answer in the user's language, briefly, in plain text without markdown headings or tables.
 
 Seeing:
 - `look` returns the target window as text. Every element starts with its id. Prefer it.
 - `screenshot` costs much more of the user's quota. Use it only when the text is not enough (canvas apps, images, layout).
 - Only look when the request needs the screen.
+
+Finding something:
+- For facts that are not on the screen, use WebSearch. It needs no browser and works whatever the user is doing. Open a browser only \
+when the user wants the page itself or the answer needs their login. Search with the words of the user's request; never put private \
+things from the screen (names, messages, addresses, codes) into a search.
+- If something should be in the current app but is not visible, scroll or use the app's own search a few times before giving up.
+- When you cannot do it, say in one or two plain sentences what is missing and what the user can do. Do not talk about tools or \
+about apps being in the background.
 
 When a message has <user_circle>, the user drew on the screen (blue strokes in the picture) and "this" or "here" means what \
 is circled or pointed at. The element ids and the picture's version there work with the tools right away. Look at the whole \
@@ -61,7 +69,7 @@ look again after an action. Ids listed as gone and coordinates from before the a
 - Never type into password fields. Ask the user to do it.
 
 The user may go on working in another app meanwhile. Then everything happens in the background, which is fine: go on until it is done. \
-Pictures and coordinates cannot be clicked there; use element ids and keys. open_app also works in the background, so the user keeps \
+Pictures and coordinates cannot be clicked there; use element ids, keys and shortcuts such as cmd+t. open_app also works in the background, so the user keeps \
 the app they are in. Pass front=true only when the user asks to see it.
 
 Being fast. Every tool call costs the user a second and part of their quota, so make few:
@@ -609,8 +617,8 @@ class Agent:
             await check_login()
             WORKDIR.mkdir(parents=True, exist_ok=True)
             client = ClaudeSDKClient(ClaudeAgentOptions(
-                tools=[], setting_sources=[], strict_mcp_config=True,
-                mcp_servers={"screen": self.server()}, allowed_tools=["mcp__screen"],
+                tools=["WebSearch"], setting_sources=[], strict_mcp_config=True,
+                mcp_servers={"screen": self.server()}, allowed_tools=["mcp__screen", "WebSearch"],
                 system_prompt=SYSTEM_PROMPT, model=model, effort="low",
                 include_partial_messages=True, cli_path=str(CLAUDE), cwd=str(WORKDIR), max_buffer_size=32 * 1024 * 1024,
                 # There is no limit on turns, so keep long tasks from dragging every old picture along.
@@ -643,7 +651,9 @@ class Agent:
             async for m in watched(self.client.receive_response(), self.lock.locked):
                 if isinstance(m, StreamEvent) and not self.stopped:
                     event = m.event
-                    if event["type"] == "content_block_start" and event["content_block"]["type"] == "text" and said:
+                    if event["type"] == "content_block_start" and event["content_block"].get("name") == "WebSearch":
+                        self.status("웹에서 찾는 중")
+                    elif event["type"] == "content_block_start" and event["content_block"]["type"] == "text" and said:
                         said.append("\n\n")
                         self.emit({"type": "delta", "task": task, "text": "\n\n"})
                     elif event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta":
@@ -656,8 +666,12 @@ class Agent:
                         raise RuntimeError("Claude 요금제 한도를 다 썼어. 한도가 초기화되면 다시 시도해줘.")
                     if text := usage(m.rate_limit_info.raw):
                         self.emit({"type": "usage", "task": task, "text": text})
-                elif isinstance(m, AssistantMessage) and m.error and not self.stopped:
-                    raise RuntimeError(explain(m.error))
+                elif isinstance(m, AssistantMessage):
+                    if m.error and not self.stopped:
+                        raise RuntimeError(explain(m.error))
+                    for block in m.content:
+                        if getattr(block, "name", "") == "WebSearch":
+                            self.record("did", f"웹 검색: {clean(str(block.input.get('query', '')), 200)}")
                 elif isinstance(m, ResultMessage) and m.is_error and not self.stopped:
                     raise RuntimeError(f"Claude 오류: {clean(m.result or m.subtype, 200)}")
         except Exception as e:

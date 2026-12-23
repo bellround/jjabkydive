@@ -424,27 +424,51 @@ final class Actions {
         for (index, combo) in combos.enumerated() {
             let (code, flags) = try Self.keyCode(combo), harmless = [kVK_Tab, kVK_Return, kVK_Escape].contains(code)
             do {
-                if index == 0 { try requireFocus(secureAllowed: harmless, true) } else {
+                // A shortcut is pressed as a menu item and types nothing, so it needs no focus of its own.
+                let isShortcut = !flags.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate])
+                if isShortcut, focusNode(try screen.requireTarget()) == nil {
+                    guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+                    guard isAway else { throw Failure("The user came to this app just now. Call look and go on.") }
+                } else if index == 0 { try requireFocus(secureAllowed: harmless, true) } else {
                     Thread.sleep(forTimeInterval: 0.03)
                     try requireFocusAway(secureAllowed: harmless)
                 }
-                if flags.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate]) {
+                if !isShortcut {
                     let letter = combo.split(separator: "+").last.map(String.init) ?? ""
                     let character = letter.count == 1 ? (flags.contains(.maskShift) ? letter.uppercased() : letter) : nil
                     try postAway(code, flags, character, task)
                 } else {
-                    // Shortcuts belong to the menu of the app in front. These can be done without it.
-                    guard let field = focusNode(try screen.requireTarget()), Screen.editable.contains(field.role) else { throw Self.needsFront }
-                    let length = (field.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
-                    switch combo {
-                    case "cmd+a": try select(CFRange(location: 0, length: length), in: field.element)
-                    case "cmd+up": try select(CFRange(location: 0, length: 0), in: field.element)
-                    case "cmd+down": try select(CFRange(location: length, length: 0), in: field.element)
-                    default: throw Self.needsFront
+                    // Keys with cmd only reach the app in front. In a text field some can be done directly, the others from the menu.
+                    if let field = focusNode(try screen.requireTarget()), Screen.editable.contains(field.role), ["cmd+a", "cmd+up", "cmd+down"].contains(combo) {
+                        let length = (field.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
+                        try select(CFRange(location: combo == "cmd+down" ? length : 0, length: combo == "cmd+a" ? length : 0), in: field.element)
+                    } else {
+                        guard let item = Self.menuItem(combo, in: AXUIElement.app(try screen.requireTarget().processIdentifier)) else { throw Self.needsFront }
+                        if [kVK_ANSI_V, kVK_ANSI_C, kVK_ANSI_X].contains(code) { returnClipboard() }
+                        try check(task)
+                        let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                        guard result == .success || result == .cannotComplete else { throw Self.needsFront }
                     }
                 }
             } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
         }
+    }
+
+    /// The menu item with this shortcut, if it can be used now.
+    static func menuItem(_ combo: String, in app: AXUIElement) -> AXUIElement? {
+        guard let (_, flags) = try? keyCode(combo), let key = combo.split(separator: "+").last, key.count == 1, let bar = app.child(kAXMenuBarAttribute) else { return nil }
+        // As in Carbon: 0 is cmd alone, 8 means without cmd.
+        let wanted = (flags.contains(.maskShift) ? 1 : 0) + (flags.contains(.maskAlternate) ? 2 : 0) + (flags.contains(.maskControl) ? 4 : 0) + (flags.contains(.maskCommand) ? 0 : 8)
+        for title in ((bar.get(kAXChildrenAttribute) as [AXUIElement]?) ?? []).dropFirst() {  // not the Apple menu: sleep, log out
+            for menu in (title.get(kAXChildrenAttribute) as [AXUIElement]?) ?? [] {
+                for item in (menu.get(kAXChildrenAttribute) as [AXUIElement]?) ?? [] {
+                    guard let letter: String = item.get(kAXMenuItemCmdCharAttribute), letter.lowercased() == key,
+                          item.get(kAXMenuItemCmdModifiersAttribute) as Int? == wanted else { continue }
+                    return item.get(kAXEnabledAttribute) as Bool? == false ? nil : item
+                }
+            }
+        }
+        return nil
     }
 
     /// Checked afterwards: typing over a selection that did not happen would add text instead of replacing it.

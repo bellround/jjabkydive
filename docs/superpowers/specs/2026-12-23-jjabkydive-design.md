@@ -64,7 +64,7 @@ Xcode 없이 Command Line Tools만 있어서 SwiftPM + 스크립트로 `.app`을
 **Claude 연결 (`agent.py`)**
 - `ClaudeSDKClient`로 세션을 유지해 후속 질문을 이어간다. 중지는 `interrupt()`.
 - `cli_path`는 `~/.local/bin/claude` 절대 경로(Finder로 켜면 PATH가 비어 있음).
-- `tools=[]`로 Bash·파일 도구를 모두 제거한다. `setting_sources=[]`, `strict_mcp_config=True`로 개인 플러그인·훅·MCP도 뺀다. 화면 도구만 남는다.
+- `tools=["WebSearch"]`로 Bash·파일 도구를 모두 제거한다. 웹 검색만 남긴다. 주소를 직접 여는 도구는 화면 내용이 새어 나갈 수 있어 넣지 않는다. `setting_sources=[]`, `strict_mcp_config=True`로 개인 플러그인·훅·MCP도 뺀다. 화면 도구와 웹 검색만 남는다.
 - 자식 프로세스 환경에서 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` 등 다른 인증 변수를 제거한다. 시작할 때 `claude auth status`가 `claude.ai`가 아니면 실행을 막는다.
 - 모델 기본값 `sonnet`, effort `low`. 모델은 설정에서 변경 가능. `max_turns`로 무한 반복을 막는다.
 
@@ -90,7 +90,7 @@ Xcode 없이 Command Line Tools만 있어서 SwiftPM + 스크립트로 `.app`을
 - 번호로 누르기 직전에 화면을 다시 읽는다. 이름이 겹치는 버튼은 주변까지 그대로여야 누른다.
 
 **뒤에서 작업하기** (위의 "맨 앞 확인", 끼어들기, `Esc` 규칙보다 우선)
-- 대상 앱이 맨 앞이 아니면 뒤에서 일한다. 버튼은 `AXPress`, 글은 한 글자씩 `postToPid`로 그 프로세스에만 보낸다. 포인터, 키보드 포커스, 클립보드를 쓰지 않으므로 사용자의 앱에 글자가 들어갈 수 없다.
+- 대상 앱이 맨 앞이 아니면 뒤에서 일한다. 버튼과 메뉴에 있는 단축키는 `AXPress`, 글은 한 글자씩 `postToPid`로 그 프로세스에만 보낸다. 포인터, 키보드 포커스, 클립보드를 쓰지 않으므로 사용자의 앱에 글자가 들어갈 수 없다.
 - 끼어들기는 대상 앱을 만졌을 때만이다. 다른 앱에서의 입력과 `Esc`는 무시한다.
 - 키마다 대상 앱의 포커스와 비밀번호 칸을 확인한다. 사용자가 대상 앱으로 돌아오면 멈추고 다시 읽는다.
 - 사용자가 다른 앱에 있으면 `open_app`은 창을 앞으로 꺼낼 수 없다.
