@@ -397,7 +397,7 @@ class Agent:
 
     async def act(self, name: str, args: dict) -> dict:
         async with self.lock:
-            _, answer = await self.checked(name, args)
+            answer = await self.checked(name, args)
             if "screen" in answer:
                 answer["text"] += "\n" + self.news(answer["screen"])
             if answer.get("image") and not self.region:
@@ -408,21 +408,17 @@ class Agent:
         before, self.seen = self.seen, screen
         return changes(before, screen)
 
-    async def checked(self, name: str, args: dict, typing_into: dict | None = None) -> tuple[dict, dict]:
-        """The only way to act. Returns what it was done to and the answer."""
+    async def checked(self, name: str, args: dict, on_clicked: bool = False) -> dict:
+        """The only way to act. `on_clicked`: only if the keyboard focus is on the element clicked last."""
         info = (await self.call("describe", {"tool": name, **args}))["info"]
-        if typing_into and typing_into.get("role") in TEXT_ROLES:
-            def elsewhere():
-                focus = info.get("element") or {}
-                return any(focus.get(k) != typing_into.get(k) for k in ("role", "label"))
-
+        if on_clicked:
             for _ in range(5):  # web pages move the focus a moment after the click
-                if not elsewhere():
+                if info.get("on_clicked"):
                     break
                 await asyncio.sleep(0.15)
                 info = (await self.call("describe", {"tool": name, **args}))["info"]
-            if elsewhere():
-                raise Refused("The click did not put the cursor in that field, so nothing was typed.")
+            if not info.get("on_clicked"):
+                raise Refused("The cursor is not in what was clicked, so nothing was typed. Check the screen, then type in a separate call.")
         if decide(self.mode, self.plan, name, args, info):
             await self.ask_user(describe(name, args, info) + ("진행할까?" if name == "type_text" else ". 진행할까?"))
             # The answer may take a while. Only what the user was shown may run.
@@ -432,7 +428,7 @@ class Agent:
         self.status({"click": f"{app}에서 클릭 중", "type_text": f"{app}에 입력 중", "press_key": f"{app}에서 키 누르는 중",
                      "press_keys": f"{app}에서 키 누르는 중",
                      "scroll": f"{app}에서 스크롤 중", "open_app": f"{app} 여는 중"}[name])
-        return info, await self.call(name, args)
+        return await self.call(name, args)
 
     async def steps(self, args: dict) -> dict:
         """Several actions in one call. Each one passes the same checks as when it is called alone."""
@@ -440,20 +436,20 @@ class Agent:
         if not 1 <= len(plan) <= 30:
             raise Refused("Give 1 to 30 steps.")
         async with self.lock:
-            screen, answer = None, {}
+            screen, answer, on_clicked = None, {}, False
             for number, parts in enumerate(plan, 1):
-                field = None
                 for i, (name, part) in enumerate(parts):
                     last = i == len(parts) - 1
                     then = "nothing" if not last else args.get("then", "text") if number == len(plan) else "text"
                     try:
-                        info, answer = await self.checked(name, {**part, "then": then}, field if name != "click" else None)
+                        answer = await self.checked(name, {**part, "then": then}, on_clicked and name != "click")
                     except Refused as e:
                         if self.stopped:
                             raise
                         known = self.news(screen) if screen else "Call look before going on."
                         raise Refused(f"Stopped at step {number} of {len(plan)} ({name}); the ones before it are done. {e}\n{known}") from None
-                    field = info.get("element") if name == "click" else field
+                    # Later steps without an element go on in the same place, until a key such as tab may have left it.
+                    on_clicked = name == "click" or (on_clicked and all(key_parts(k)[1] in MOVE_KEYS or k == "cmd+a" for k in part.get("keys", [])))
                     screen = answer.get("screen")
             if screen:
                 answer["text"] += "\n" + self.news(screen)

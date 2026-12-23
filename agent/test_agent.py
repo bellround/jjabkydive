@@ -14,7 +14,7 @@ class Swift:
 
     def __init__(self, mode="once", replies=(), element=None, terminal=False):
         self.ran, self.questions, self.replies = [], [], list(replies)
-        self.element, self.terminal = element, terminal
+        self.element, self.terminal, self.on_clicked = element, terminal, True
         self.agent = A.Agent(self.receive, mode=mode, task=1, stopped=False)
 
     def receive(self, m):
@@ -24,7 +24,7 @@ class Swift:
                 reply = self.replies.pop(0)
                 self.later({"type": "reply", "id": m["id"], "task": m["task"], **reply})
         elif m["type"] == "call":
-            info = {"app": DISCORD, "element": self.element, "terminal": self.terminal}
+            info = {"app": DISCORD, "element": self.element, "terminal": self.terminal, "on_clicked": self.on_clicked}
             if m["tool"] == "resolve_app" or m["args"].get("tool") == "open_app":
                 info = {"app": APPS[m["args"]["app"].lower()]}
             elif m["tool"] != "describe":
@@ -272,17 +272,13 @@ async def test_steps():
         await refused(s.agent.steps({"steps": [{"text": "a"}, bad]}))
         assert len(s.ran) == n  # nothing runs when one of them is wrong
     # The click led somewhere else: do not type there.
+    for steps in ([{"element": "1", "text": "a", "replace": True}], [{"element": "1"}, {"text": "a"}], [{"element": "1", "keys": ["a"]}]):
+        s = Swift("never", element=field)  # same name, but not what was clicked
+        s.on_clicked = False
+        assert "cursor" in await refused(s.agent.steps({"steps": steps})) and s.ran == ["click"]
     s = Swift("never", element=field)
-    real = s.receive
-
-    def receive(m):
-        real(m)
-        if m.get("tool") == "click":
-            s.element = {"role": "AXTextArea", "label": "메시지"}
-
-    s.agent.emit = receive
-    assert "cursor" in await refused(s.agent.steps({"steps": [{"element": "1", "text": "a", "replace": True}]}))
-    assert s.ran == ["click"]
+    s.on_clicked = False
+    await s.agent.steps({"steps": [{"keys": ["tab"]}, {"text": "a"}]})  # no click, nothing to compare with
 
 
 def test_changes():

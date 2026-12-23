@@ -30,6 +30,7 @@ final class Actions {
     let screen = Screen()
     let safety = Safety()
     private var seenFocus: Node?  // what the approval check was told about the keyboard focus
+    private var clicked: AXUIElement?  // the last element clicked by id
     private var focusChanges = 0  // tells two elements with the same name apart
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
@@ -125,9 +126,25 @@ final class Actions {
             if focus?.element != seenFocus?.element { focusChanges += 1 }
             seenFocus = focus
             info["focus"] = focusChanges
+            info["on_clicked"] = isOnClicked(focus?.element)
             if let seenFocus { info["element"] = ["role": seenFocus.role, "label": seenFocus.label] }
         }
         return info
+    }
+
+    /// The focus is the element clicked last, inside it, or around it (text inside a field).
+    private func isOnClicked(_ focus: AXUIElement?) -> Bool {
+        guard let focus, let clicked else { return false }
+        func isInside(_ inner: AXUIElement, _ outer: AXUIElement, _ levels: Int) -> Bool {
+            var element: AXUIElement? = inner
+            for _ in 0..<levels {
+                guard let now = element else { return false }
+                if now == outer { return true }
+                element = now.child(kAXParentAttribute)
+            }
+            return false
+        }
+        return isInside(focus, clicked, 8) || (Screen.editable.contains(focus.role) && isInside(clicked, focus, 8))
     }
 
     private func focusNode(_ target: NSRunningApplication) -> Node? {
@@ -285,9 +302,11 @@ final class Actions {
 
     private func click(_ args: [String: Any], _ task: Int) throws {
         let double = args["double"] as? Bool ?? false
+        clicked = nil
         if let id = args["element"] as? String {
             let node = try screen.versions.element(id)
             guard node.element.role == node.role, node.element.label == node.label else { throw Versions<Node>.stale }
+            clicked = node.element
             var names: CFArray?
             AXUIElementCopyActionNames(node.element, &names)
             if !double, !Screen.editable.contains(node.role), (names as? [String])?.contains(kAXPressAction) == true {

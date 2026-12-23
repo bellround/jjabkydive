@@ -430,16 +430,22 @@ func selfCheck() {
         "finds what was circled, not the whole window")
 
     var versions = Versions<String>()
-    let ids = versions.add(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+    let ids = versions.add(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]) { $0 }
     let shot = versions.add(retina)
     expect((try? versions.element("\(ids[6])")) == "g", "look ids survive a screenshot")
     versions.invalidate()
     expect(fails { _ = try versions.element("\(ids[6])") } && fails { _ = try versions.shot(shot) }, "acting drops old ids and coordinates")
-    let after = versions.add(["X", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+    let after = versions.add(["X", "b", "c", "d", "e", "f", "g", "h", "i", "j"]) { $0 }
     expect(Array(after[4...]) == Array(ids[4...]) && Set(after[..<4]).isDisjoint(with: ids) && (try? versions.element("\(ids[6])")) == "g"
         && fails { _ = try versions.element("\(ids[1])") }, "unchanged elements keep their id, those next to a change do not")
+    // Two rows with the same button at the end of each; only the far end of the second row becomes another item.
+    var rows = Versions<String>()
+    let kind = { (e: String) in String(e.prefix(while: { $0 != "#" })) }
+    let first = rows.add(["mail1", "a", "b", "c", "d", "delete#1", "mail2", "e", "f", "g", "h", "delete#2"], name: kind)
+    let second = rows.add(["mail1", "a", "b", "c", "d", "delete#1", "mail3", "e", "f", "g", "h", "delete#2"], name: kind)
+    expect(first[11] != second[11] && first[1] == second[1], "a repeated button gets a new id when its row becomes another item")
     versions.forget()
-    expect(Set(versions.add(["g", "h"])).isDisjoint(with: ids + after) && fails { _ = try versions.element("\(ids[6])") }, "after the user stepped in no old id returns")
+    expect(Set(versions.add(["g", "h"]) { $0 }).isDisjoint(with: ids + after) && fails { _ = try versions.element("\(ids[6])") }, "after the user stepped in no old id returns")
 
     func picture(_ button: CGRect?, _ color: NSColor = .black) -> CGImage {
         let context = CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),

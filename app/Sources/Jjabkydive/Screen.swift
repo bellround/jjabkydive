@@ -43,12 +43,19 @@ struct Versions<Element: Hashable> {
     static var stale: Failure { Failure("That is out of date. Call look again and use the new ids.") }
 
     /// Returns one id per element. `whole` is false for a reading of only a part of the window.
-    mutating func add(_ now: [Element], whole: Bool = true) -> [Int] {
+    /// `name` is what Claude tells elements apart by.
+    mutating func add(_ now: [Element], whole: Bool = true, name: (Element) -> String) -> [Int] {
         let places = whole ? Dictionary(known.enumerated().map { ($1.element, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
-        // A reused list row can keep its button while the text next to it becomes another item, so the surroundings must match too.
-        // ponytail: 3 lines each way; a longer row whose far end alone changed keeps its ids
+        // A reused list row can keep its button while the text next to it becomes another item, so the surroundings must match too:
+        // 3 lines each way, and for a name that repeats ("Delete" in every row) everything up to the same name in the rows around it.
+        // ponytail: rows that differ only in the values of their fields look the same; add values to Node if that ever matters
+        var before = [Int?](repeating: nil, count: now.count), after = before, lastSeen: [String: Int] = [:]
+        for (i, element) in now.enumerated() {
+            if let last = lastSeen.updateValue(i, forKey: name(element)) { (before[i], after[last]) = (i - last, i - last) }
+        }
         func unchanged(_ i: Int, _ place: Int) -> Bool {
-            (-3...3).allSatisfy { d in
+            let back = max(3, before[i] ?? after[i] ?? 0), ahead = max(3, after[i] ?? before[i] ?? 0)
+            return (-back...ahead).allSatisfy { d in
                 let old = known.indices.contains(place + d) ? known[place + d].element : nil
                 return old == (now.indices.contains(i + d) ? now[i + d] : nil)
             }
@@ -292,7 +299,7 @@ final class Screen {
             visit(menu, 0, false)
         }
 
-        let ids = versions.add(nodes, whole: marks == nil)
+        let ids = versions.add(nodes, whole: marks == nil) { "\($0.role) \($0.label)" }
         var text = "app: \(target.localizedName ?? "?")\nwindow: \(Self.short(window.label, 200))\n"
         text += zip(ids, lines).map { "\($0) \($1)" }.joined(separator: "\n")
         if cut { text += "\n(cut: more on screen than fits; scroll or take a screenshot)" }

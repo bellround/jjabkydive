@@ -40,9 +40,15 @@ class Window:
             place = {e: i for i, (_, e) in enumerate(self.known)}
             at = lambda list, i: list[i] if 0 <= i < len(list) else None
             old, ids = [e for _, e in self.known], []
+            before, after, seen = {}, {}, {}
             for i, e in enumerate(now):
+                if e[1:] in seen:
+                    before[i] = after[seen[e[1:]]] = i - seen[e[1:]]
+                seen[e[1:]] = i
+            for i, e in enumerate(now):
+                back, ahead = max(3, before.get(i, after.get(i, 0))), max(3, after.get(i, before.get(i, 0)))
                 p = place.get(e)
-                if p is not None and all(at(old, p + d) == at(now, i + d) for d in range(-3, 4)):
+                if p is not None and all(at(old, p + d) == at(now, i + d) for d in range(-back, ahead + 1)):
                     ids.append(self.known[p][0])
                 else:
                     self.last += 1
@@ -202,7 +208,7 @@ async def once(A, kind, verbose) -> dict:
             if a["tool"] in {"type_text", "press_key", "press_keys"}:
                 key, role, label = next((e for e in window.body() if e[0] == window.focus), (None, "", ""))
             role = {"textfield": "AXTextField", "textarea": "AXTextArea"}.get(role, role)
-            answer["info"] = {"app": APP, "terminal": False, "element": {"role": role, "label": label}}
+            answer["info"] = {"app": APP, "terminal": False, "on_clicked": True, "element": {"role": role, "label": label}}
         else:
             calls.append(tool)
             wrong = None if tool == "look" else "Not available in this app." if tool in {"screenshot", "open_app"} else window.act(tool, a)
