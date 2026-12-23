@@ -164,7 +164,7 @@ extension AXUIElement {
     /// The name a person would use. Falls back to the text inside, as web buttons often have no title.
     var label: String {
         let role = self.role
-        if role == kAXStaticTextRole { return (get(kAXValueAttribute) as String?) ?? "" }
+        if role == kAXStaticTextRole, let text: String = get(kAXValueAttribute), !text.isEmpty { return text }
         for name in [kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", kAXHelpAttribute] {
             if let text: String = get(name), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
         }
@@ -271,16 +271,17 @@ final class Screen {
         }
         let window = try self.window()
         let bounds = window.frame ?? .infinite
-        var nodes: [Node] = [], lines: [String] = [], size = 0, visited = 0, cut = false
-        let deadline = Date().addingTimeInterval(4)
+        var nodes: [Node] = [], lines: [String] = [], size = 0, visited = 0, cut = false, seen: Set<AXUIElement> = []
+        var deadline = Date().addingTimeInterval(4), most = (nodes: 5000, size: 24_000)
         let attributes = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
                           kAXFocusedAttribute, kAXEnabledAttribute] as CFArray
 
-        func visit(_ element: AXUIElement, _ depth: Int, _ insideNamed: Bool) {
+        func visit(_ element: AXUIElement, _ depth: Int, _ insideNamed: Bool, _ cell: String = "") {
             // ponytail: fixed budget; very long pages are cut and Claude is told to scroll
-            if visited > 5000 || size > 24_000 || Date() > deadline { cut = true; return }
+            if visited > most.nodes || size > most.size || Date() > deadline { cut = true; return }
             guard depth < 80 else { return }
             visited += 1
+            let isNew = seen.insert(element).inserted
             var raw: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &raw) == .success,
                   let values = raw as? [AnyObject], values.count == 6 else { return }
@@ -288,10 +289,13 @@ final class Screen {
             let frame = AXUIElement.rect(values[1], values[2])
             if let frame, frame.width > 1, frame.height > 1, !frame.intersects(bounds) { return }
 
-            var named = insideNamed
+            var named = insideNamed, cell = cell
+            let children = values[3] as? [AXUIElement] ?? []
             let isText = role == kAXStaticTextRole
             let wanted = marks.map { Self.marked(frame, by: $0) } ?? true
-            if wanted, Self.named.contains(role) || Self.editable.contains(role) || Self.other.contains(role), !(insideNamed && isText) {
+            // Tables would come three times: as row, as cells and as the text in them.
+            let isCells = role == "AXRow" && children.prefix(3).contains { $0.role == "AXCell" }
+            if isNew, !isCells, wanted, Self.named.contains(role) || Self.editable.contains(role) || Self.other.contains(role), !(insideNamed && isText) {
                 let label = element.label
                 var line = isText ? "text" : role.dropFirst(2).lowercased()
                 if !label.isEmpty { line += " \"\(Self.short(label, isText ? 600 : 160))\"" }
@@ -304,17 +308,24 @@ final class Screen {
                 if values[4] as? Bool == true { line += " focused" }
                 if values[5] as? Bool == false { line += " disabled" }
                 let silent = label.allSatisfy(\.isWhitespace) && ["AXImage", "AXStaticText", "AXHeading", "AXCell", "AXRow"].contains(role)
-                if !silent {
+                if !silent, !(isText && Self.isRepeated(label, in: cell)) {
                     nodes.append(Node(element: element, role: role, label: label))
                     lines.append(line)
                     size += line.count + 8
                     if !["AXCell", "AXRow"].contains(role) { named = true }
+                    if role == "AXCell" { cell = Self.short(label, 160) }
                 }
             }
             if Self.editable.contains(role) { return }
-            for child in values[3] as? [AXUIElement] ?? [] { visit(child, depth + 1, named) }
+            for child in children { visit(child, depth + 1, named, cell) }
         }
         visit(window, 0, false)
+        // Dialogs of web pages come last, after a long list that may have used up the budget. The part being worked in always gets read.
+        if cut, let part = workingPart(target, bounds) {
+            most = (visited + 2000, size + 8000)
+            deadline = Date().addingTimeInterval(1.5)
+            visit(part, 0, false)
+        }
         // Open menus are not inside the window.
         for menu in (AXUIElement.app(target.processIdentifier).get(kAXChildrenAttribute) as [AXUIElement]? ?? []) where menu.role == kAXMenuRole {
             visit(menu, 0, false)
@@ -331,6 +342,20 @@ final class Screen {
         if marks == nil { lastText = text }
         return text
     }
+
+    /// The dialog or section around the keyboard focus.
+    private func workingPart(_ target: NSRunningApplication, _ bounds: CGRect) -> AXUIElement? {
+        var next = AXUIElement.app(target.processIdentifier).child(kAXFocusedUIElementAttribute), part: AXUIElement?
+        for _ in 0..<60 {
+            guard let element = next, element.role != kAXWindowRole else { break }
+            if ["AXApplicationDialog", "AXDialog"].contains(element.get(kAXSubroleAttribute) ?? "") { return element }
+            if let frame = element.frame, frame.width * frame.height < bounds.width * bounds.height / 2 { part = element }
+            next = element.child(kAXParentAttribute)
+        }
+        return part
+    }
+
+    static func isRepeated(_ text: String, in cell: String) -> Bool { !cell.isEmpty && cell.contains(short(text, 600)) }
 
     private static func name(_ node: Node) -> String { "\(node.role) \(node.label)" }
 

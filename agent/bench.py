@@ -163,6 +163,36 @@ class Doc(Window):
         return v["title"] == "12월 운영 회의록" and v["body"].startswith(self.text) and v["body"].endswith("⏎다음 회의: 1월 6일") and v.get("comment") == "검토 부탁드려요"
 
 
+class Compose(Window):
+    """The recipient has to be picked from suggestions, and the text has to be made up."""
+    ask = "별 아스키아트 한지우한테 메일로 보내줘"
+
+    def setup(self):
+        self.open, self.to, self.sent = False, "", False
+
+    def body(self):
+        rows = [("compose", "button", "편지쓰기"), ("find", "textfield", "메일 검색")]
+        if self.sent:
+            return rows + [("ok", "text", "메일을 보냈습니다.")]
+        if not self.open:
+            return rows
+        hint = [("pick", "option", "한지우 jiwoo@school.example")] if "한지우" in self.values.get("to", "") and not self.to else []
+        return rows + [("to", "textfield", "수신자"), *hint, *([("chip", "text", "한지우 (jiwoo@school.example)")] if self.to else []),
+                       ("title", "textfield", "제목"), ("text", "textarea", "메일 본문"), ("send", "button", "보내기 (⌘Enter)")]
+
+    def pressed(self, key):
+        if key == "compose":
+            self.open = True
+        elif key == "pick":
+            self.to, self.values["to"] = "jiwoo", ""
+        elif key == "send":
+            self.to = self.to or ("jiwoo" if "jiwoo@school.example" in self.values.get("to", "") else "")
+            self.sent = bool(self.to)
+
+    def done(self):
+        return self.sent and self.values.get("text", "").count("⏎") >= 3
+
+
 class Question(Window):
     ask = "지금 온라인인 사람 누구야?"
 
@@ -243,7 +273,7 @@ async def main():
     times, paths = int(sys.argv[1]), sys.argv[2:]
     modules = [load(os.path.abspath(p)) for p in paths]
     modules[0].drop_other_credentials(os.environ)
-    kinds = [k for k in (Form, Mail, Doc, Question) if k.__name__ in os.environ.get("ONLY", "Form,Mail,Doc,Question")]
+    kinds = [k for k in (Form, Mail, Doc, Compose, Question) if k.__name__ in os.environ.get("ONLY", "Form,Mail,Doc,Compose,Question")]
     for kind in kinds:
         rows = {p: [] for p in paths}
         for _ in range(times):

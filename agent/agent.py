@@ -381,6 +381,7 @@ class Agent:
     running: asyncio.Task | None = None
     region: bool = False  # whether the last screenshot was only a part
     seen: str | None = None  # the window text Claude knows, which changes are measured against
+    spent: dict = field(default_factory=dict)  # where the time of this task went
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one tool at a time
 
     def record(self, kind: str, text: str) -> None:
@@ -419,7 +420,14 @@ class Agent:
         return answer
 
     async def call(self, name: str, args: dict) -> dict:
+        began = time.time()
         answer = await self.request("call", tool=name, args=args)
+        self.spent["app"] = self.spent.get("app", 0) + time.time() - began
+        if name in {"look", "screenshot"} or answer.get("image"):
+            kind = "look" if name == "look" else "picture"
+            self.spent[kind] = self.spent.get(kind, 0) + 1
+        if "\n(cut:" in answer.get("screen", ""):
+            self.spent["cut"] = self.spent.get("cut", 0) + 1
         if not answer.get("ok"):
             raise Refused(answer.get("text") or "The app could not do this.")
         return answer
@@ -665,7 +673,7 @@ class Agent:
 
     async def answer(self, msg: dict) -> None:
         task, failure = msg["task"], ""
-        said, self.seen, self.region = [], None, False
+        said, self.seen, self.region, self.spent, began = [], None, False, {}, time.time()
         self.record("ask", msg["text"])
         try:
             await self.connect(msg.get("model") or "sonnet")
@@ -703,6 +711,8 @@ class Agent:
             await self.disconnect()  # start clean next time
         finally:
             self.record("said", "".join(said).strip())
+            # Not shown in the record window; for finding out why something was slow.
+            self.record("time", json.dumps({"all": round(time.time() - began, 1), **{k: round(v, 1) for k, v in self.spent.items()}}))
             if failure:
                 self.record("error", failure)
             elif self.stopped:

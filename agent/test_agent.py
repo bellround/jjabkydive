@@ -361,7 +361,9 @@ async def test_answers_are_recorded():
             await s.agent.handle({"type": "ask", "task": task, "text": "인사해", "approval": "never"})
             await s.agent.running
         [file] = Path(folder).iterdir()
-        kinds = [(e["kind"], e["text"]) for e in map(json.loads, file.read_text().splitlines())]
+        entries = [(e["kind"], e["text"]) for e in map(json.loads, file.read_text().splitlines())]
+        assert [json.loads(text).keys() >= {"all"} for kind, text in entries if kind == "time"] == [True, True]
+        kinds = [e for e in entries if e[0] != "time"]
         assert kinds == [("ask", "인사해"), ("said", "안녕"), ("ask", "인사해"), ("said", "안녕"), ("error", "끊김")], kinds
 
 

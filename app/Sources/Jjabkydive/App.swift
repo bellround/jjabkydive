@@ -427,6 +427,8 @@ func selfCheck() {
         if !ok { exit(1) }
     }
     func fails(_ body: () throws -> Void) -> Bool { do { try body(); return false } catch { return true } }
+    expect(Screen.isRepeated("회의 시간", in: "박지훈 회의 시간 변경") && !Screen.isRepeated("삭제", in: "박지훈") && !Screen.isRepeated("박지훈", in: ""),
+           "text already in its table cell is listed once")
     let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
     let retina = ShotMap(window: CGRect(x: 100, y: 50, width: 400, height: 300), display: main, backing: 2)
     expect(retina.scale == 2 && retina.point(x: 200, y: 100) == CGPoint(x: 200, y: 100), "retina: small window keeps full detail")
