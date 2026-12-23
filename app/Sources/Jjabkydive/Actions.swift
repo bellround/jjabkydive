@@ -47,6 +47,7 @@ final class Actions {
     var releaseFocus: () -> Void = {}
     var passThrough: (Bool) -> Void = { _ in }
     var chatIsKey: () -> Bool = { false }
+    var chatCovers: (CGPoint) -> Bool = { _ in true }  // point from the top left
     var chatHasDraft: () -> Bool = { false }
     var tapWorks: () -> Bool = { false }
     var mark: (CGRect, String) -> Void = { _, _ in }
@@ -181,8 +182,10 @@ final class Actions {
         let away = isAway
         if !away {
             // 2. The chat window must not catch what is meant for the app.
-            DispatchQueue.main.sync(execute: releaseFocus)
-            Thread.sleep(forTimeInterval: 0.05)
+            if DispatchQueue.main.sync(execute: chatIsKey) {
+                DispatchQueue.main.sync(execute: releaseFocus)
+                Thread.sleep(forTimeInterval: 0.05)
+            }
 
             // 3. Right app in front?
             let alive = screen.target.map { !$0.isTerminated } ?? false
@@ -194,6 +197,7 @@ final class Actions {
         switch tool {
         case "click": try click(args, away, task)
         case "type_text":
+            returnClipboard()  // may wait, so before the checks
             try requireFocus(secureAllowed: false, away)
             let text = args["text"] as? String ?? ""
             try away ? typeAway(text, task) : paste(text, task)
@@ -205,7 +209,8 @@ final class Actions {
         }
         screen.invalidate()
         let then = args["then"] as? String ?? "text"
-        Thread.sleep(forTimeInterval: then == "text" ? 0.35 : 0.12)
+        // "quick" and "nothing" come from inside `steps`: the next action follows at once and makes its own checks.
+        Thread.sleep(forTimeInterval: ["text": 0.35, "screenshot": 0.12][then] ?? 0.03)
         try check(task)
         // If the user stepped in meanwhile, keep it that way: Claude must look by itself.
         if safety.needsLook { return ["text": note + " The user stepped in; call look before the next action."] }
@@ -215,9 +220,25 @@ final class Actions {
             guard let shot = try? screen.screenshotAgain() else { return ["text": note + " The picture could not be taken; call screenshot."] }
             return ["text": note + "\n" + shot.text, "image": shot.jpeg]
         default:
-            guard let seen = try? screen.look() else { return ["text": note + " The screen could not be read; call look."] }
+            guard let seen = then == "quick" && tool != "type_text" ? settled() : try? screen.look() else { return ["text": note + " The screen could not be read; call look."] }
             return ["text": note, "screen": seen]
         }
+    }
+
+    /// The screen as soon as it has changed and stopped changing, or after as long as a fixed wait would take.
+    /// Never sooner while nothing changed: a list that is about to move would leave ids pointing at the wrong row.
+    private func settled() -> String? {
+        // A pressed button gets the focus long before its effect shows, so that is not a change.
+        func plain(_ text: String?) -> String? { text?.replacingOccurrences(of: " focused", with: "") }
+        let before = plain(screen.lastText), deadline = Date().addingTimeInterval(0.32)
+        var now = try? screen.look()
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.06)
+            let next = try? screen.look()
+            if next == now, plain(now) != before { break }
+            now = next
+        }
+        return now
     }
 
     /// Many keys in one go. Every one is checked, since earlier ones may have moved the focus or the user may step in.
@@ -255,6 +276,8 @@ final class Actions {
         for (index, (code, flags)) in codes.enumerated() {
             if index > 0 { Thread.sleep(forTimeInterval: 0.04) }
             let harmless = [kVK_Tab, kVK_Return, kVK_Escape].contains(code)
+            // These use the clipboard, which must be the user's again. Waiting for that comes before the checks.
+            if flags.contains(.maskCommand), [kVK_ANSI_V, kVK_ANSI_C, kVK_ANSI_X].contains(code) { returnClipboard() }
             do {
                 guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
                 try requireFront()
@@ -347,7 +370,7 @@ final class Actions {
             if let units = character.map({ Array($0.utf16) }) { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
             event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
             event.postToPid(pid)
-            Thread.sleep(forTimeInterval: 0.012)
+            Thread.sleep(forTimeInterval: 0.004)  // 0.001 also worked in Chrome; this leaves room for slower apps
         }
     }
 
@@ -364,6 +387,11 @@ final class Actions {
                 throw Failure("Line breaks cannot be typed into a terminal or code editor while the user is in another app. Type one line without them.")
             }
             guard describedAway else { throw Failure("The user went to another app just now. Nothing was typed. Try again.") }
+        }
+        // Native fields take it all at once.
+        if !screen.targetIsWeb, !isLine || !text.contains(where: \.isNewline) {
+            try requireFocusAway(secureAllowed: false)
+            if try insertAway(text, in: field.element, task) { return }
         }
         for (index, character) in text.enumerated() {
             do {
@@ -382,6 +410,7 @@ final class Actions {
     /// Native fields take text directly; web pages report success but ignore it.
     private func insertAway(_ text: String, in field: AXUIElement, _ task: Int) throws -> Bool {
         try check(task)
+        guard !screen.targetIsWeb else { return false }
         let before: String? = field.get(kAXValueAttribute)
         guard before != nil, AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success else { return false }
         for _ in 0..<4 {
@@ -487,13 +516,16 @@ final class Actions {
     private func withMouse(at point: CGPoint, _ body: () throws -> Void) throws {
         try requireUncovered(point)
         let before = CGEvent(source: nil)?.location
-        DispatchQueue.main.sync { passThrough(true) }
+        let covered = DispatchQueue.main.sync { chatCovers(point) }  // only then the windows have to change, which takes a moment
+        if covered {
+            DispatchQueue.main.sync { passThrough(true) }
+            Thread.sleep(forTimeInterval: 0.06)
+        }
         defer {
-            Thread.sleep(forTimeInterval: 0.1)
-            DispatchQueue.main.sync { passThrough(false) }
+            Thread.sleep(forTimeInterval: covered ? 0.1 : 0.02)
+            if covered { DispatchQueue.main.sync { passThrough(false) } }
             if let before { CGWarpMouseCursorPosition(before) }
         }
-        Thread.sleep(forTimeInterval: 0.06)
         try body()
     }
 
@@ -545,6 +577,20 @@ final class Actions {
         }
     }
 
+    /// The user's clipboard while it holds Claude's text.
+    private var borrowed: (items: [NSPasteboardItem], count: Int, until: Date)?
+
+    /// Waits until the last paste has surely been read, then puts the user's clipboard back, unless they copied something meanwhile.
+    func returnClipboard() {
+        guard let mine = borrowed else { return }
+        borrowed = nil
+        Thread.sleep(until: mine.until)
+        let board = NSPasteboard.general
+        guard board.changeCount == mine.count else { return }
+        board.clearContents()
+        if !mine.items.isEmpty { board.writeObjects(mine.items) }
+    }
+
     /// Pasting avoids the Korean input method and never presses Enter.
     private func paste(_ text: String, _ task: Int) throws {
         let board = NSPasteboard.general
@@ -553,21 +599,30 @@ final class Actions {
             for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
             return copy
         }
+        let field = focusNode(try screen.requireTarget())?.element
+        let before: String? = field?.get(kAXValueAttribute)
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
         // Asks clipboard managers not to keep this.
         item.setData(Data(), forType: .init("org.nspasteboard.TransientType"))
         board.clearContents()
         board.writeObjects([item])
-        let mine = board.changeCount
-        defer {
-            Thread.sleep(forTimeInterval: 0.4)  // slow apps read the clipboard late
-            if board.changeCount == mine {
-                board.clearContents()
-                if !saved.isEmpty { board.writeObjects(saved) }
+        borrowed = (saved, board.changeCount, Date().addingTimeInterval(0.4))  // slow apps read the clipboard late
+        defer { Self.queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.returnClipboard() } }
+        try key(kVK_ANSI_V, .maskCommand, task)
+
+        // Text that has arrived in the field proves that the clipboard has been read.
+        let start = String(text.prefix(20).prefix { !$0.isNewline })
+        guard let field, let before, !start.isEmpty else { return }
+        for _ in 0..<15 {
+            Thread.sleep(forTimeInterval: 0.01)
+            guard let now: String = field.get(kAXValueAttribute) else { return }
+            if now != before, now.contains(start) {
+                borrowed?.until = .distantPast
+                returnClipboard()
+                return
             }
         }
-        try key(kVK_ANSI_V, .maskCommand, task)
     }
 
     private func key(_ code: Int, _ flags: CGEventFlags, _ task: Int) throws {

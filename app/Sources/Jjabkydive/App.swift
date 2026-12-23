@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.releaseFocus = { [panels] in panels.releaseKey() }
         actions.passThrough = { [panels] in panels.passThrough = $0 }
         actions.chatIsKey = { [panels] in panels.bar.isKeyWindow }
+        actions.chatCovers = { [panels] in panels.contains(CGPoint(x: $0.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - $0.y)) }
         actions.chatHasDraft = { [panels] in panels.bar.isKeyWindow && !panels.model.draft.isEmpty }
         actions.mark = { [weak self] in
             guard let self, self.approval == nil else { return }
@@ -88,6 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ note: Notification) {
         actions.safety.block()
+        // Not longer than this: an action in the queue may itself be waiting for the main thread.
+        let returned = DispatchSemaphore(value: 0)
+        Actions.queue.async { [actions] in actions.returnClipboard(); returned.signal() }
+        _ = returned.wait(timeout: .now() + 0.6)
         bridge.quit()
     }
 

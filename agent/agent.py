@@ -450,10 +450,10 @@ class Agent:
         """The only way to act. `on_clicked`: only if the keyboard focus is on the element clicked last."""
         info = (await self.call("describe", {"tool": name, **args}))["info"]
         if on_clicked:
-            for _ in range(5):  # web pages move the focus a moment after the click
+            for _ in range(25):  # web pages move the focus a moment after the click
                 if info.get("on_clicked"):
                     break
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.03)
                 info = (await self.call("describe", {"tool": name, **args}))["info"]
             if not info.get("on_clicked"):
                 raise Refused("The cursor is not in what was clicked, so nothing was typed. Check the screen, then type in a separate call.")
@@ -488,7 +488,7 @@ class Agent:
             for number, parts in enumerate(plan, 1):
                 for i, (name, part) in enumerate(parts):
                     last = i == len(parts) - 1
-                    then = "nothing" if not last else args.get("then", "text") if number == len(plan) else "text"
+                    then = "nothing" if not last else args.get("then", "text") if number == len(plan) else "quick"
                     try:
                         answer = await self.checked(name, {**part, "then": then}, on_clicked and name != "click")
                     except Refused as e:

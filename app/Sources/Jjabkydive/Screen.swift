@@ -181,6 +181,7 @@ final class Screen {
 
     var target: NSRunningApplication?
     private(set) var versions = Versions<Node>()
+    private(set) var lastText = ""  // the last whole reading; ids of unchanged elements stay, so equal text means an equal screen
     private var lastCrop: (region: CGRect, scale: CGFloat)?  // what `then: screenshot` shows again
     private var pictures: [Int: CGImage] = [:]  // what Claude saw, by screenshot version
     private var awake: Set<pid_t> = [], web: Set<pid_t> = []  // apps whose content is a web page
@@ -314,8 +315,11 @@ final class Screen {
             text += "\n(The content is hidden behind other windows, so it cannot be read. Ask the user to keep the window visible, for example beside theirs or on another monitor.)"
         }
         if nodes.count < 5, marks == nil { text += "\n(This app exposes little text. A screenshot may help.)" }
+        if marks == nil { lastText = text }
         return text
     }
+
+    var targetIsWeb: Bool { target.map { web.contains($0.processIdentifier) } ?? false }
 
     private func hasPage(_ window: AXUIElement) -> Bool {
         var level = [window]
