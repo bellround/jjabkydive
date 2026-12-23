@@ -1,0 +1,173 @@
+"""Run: uv run test_agent.py"""
+
+import asyncio
+
+import agent as A
+
+DISCORD = {"name": "Discord", "bundle": "com.hnc.Discord"}
+NOTION = {"name": "Notion", "bundle": "notion.id"}
+APPS = {"discord": DISCORD, "notion": NOTION}
+
+
+class Swift:
+    """Stands in for the app: answers calls, records what really ran."""
+
+    def __init__(self, mode="once", replies=(), element=None, terminal=False):
+        self.ran, self.questions, self.replies = [], [], list(replies)
+        self.element, self.terminal = element, terminal
+        self.agent = A.Agent(self.receive, mode=mode, task=1, stopped=False)
+
+    def receive(self, m):
+        if m["type"] == "approve":
+            self.questions.append(m["text"])
+            if self.replies:
+                reply = self.replies.pop(0)
+                self.later({"type": "reply", "id": m["id"], "task": m["task"], **reply})
+        elif m["type"] == "call":
+            info = {"app": DISCORD, "element": self.element, "terminal": self.terminal}
+            if m["tool"] == "resolve_app" or m["args"].get("tool") == "open_app":
+                info = {"app": APPS[m["args"]["app"].lower()]}
+            elif m["tool"] != "describe":
+                self.ran.append(m["tool"])
+            self.later({"type": "result", "id": m["id"], "task": m["task"], "ok": True, "info": info, "text": "screen"})
+
+    def later(self, msg):
+        asyncio.get_running_loop().call_soon(lambda: asyncio.ensure_future(self.agent.handle(msg)))
+
+
+YES, NO = {"text": "응"}, {"text": "응 근데 제목은 바꿔"}
+
+
+async def refused(coro):
+    try:
+        await coro
+    except A.Refused as e:
+        return str(e)
+    raise AssertionError("should have been refused")
+
+
+def plan(apps=("Discord",), risky=(), steps="메모 저장"):
+    return {"apps": list(apps), "risky": list(risky), "steps": steps}
+
+
+async def test_once_mode():
+    s = Swift(replies=[YES])
+    assert "propose_plan" in await refused(s.agent.act("type_text", {"text": "hi"}))
+    await s.agent.propose(plan())
+    await s.agent.act("type_text", {"text": "hi"})
+    assert s.ran == ["type_text"] and len(s.questions) == 1
+    # Approved as "save a note": pressing Enter must still be refused.
+    assert "enter" in await refused(s.agent.act("press_key", {"key": "cmd+Enter"}))
+    assert "not in the approved plan" in await refused(s.agent.act("open_app", {"app": "Notion"}))
+    assert s.ran == ["type_text"]
+
+
+async def test_plan_covers_listed_risk():
+    s = Swift(replies=[YES])
+    await s.agent.propose(plan(["Discord", "Notion"], [{"app": "Discord", "kind": "enter"}]))
+    assert "Discord에서 Enter 누르기" in s.questions[0] and "Claude 설명: 메모 저장" in s.questions[0]
+    await s.agent.act("press_key", {"key": "enter"})
+    await s.agent.act("open_app", {"app": "Notion"})
+    assert s.ran == ["press_key", "open_app"]
+
+
+async def test_plan_button_label_must_match():
+    s = Swift(replies=[YES], element={"role": "AXButton", "label": "모두 삭제"})
+    await s.agent.propose(plan(risky=[{"app": "Discord", "kind": "button", "label": "전송"}]))
+    await refused(s.agent.act("click", {"element": "1:1"}))
+    assert s.ran == []
+
+
+async def test_risky_mode():
+    s = Swift("risky", [YES, NO, {"rejected": True}])
+    await s.agent.act("type_text", {"text": "a\nb"})
+    assert not s.questions
+    await s.agent.act("press_key", {"key": "return"})
+    assert s.questions == ["Discord에서 Enter 누르기. 진행할까?"]
+    assert "제목은 바꿔" in await refused(s.agent.act("press_key", {"key": "return"}))
+    assert "rejected" in await refused(s.agent.act("open_app", {"app": "Notion"}))
+    assert s.ran == ["type_text", "press_key"]
+
+
+async def test_every_mode():
+    s = Swift("every", [YES, YES])
+    await s.agent.act("scroll", {"direction": "down"})
+    await s.agent.act("type_text", {"text": "그대로 보여줘"})
+    assert len(s.questions) == 2 and "그대로 보여줘" in s.questions[1]
+
+
+async def test_stop_and_new_ask():
+    s = Swift("risky")  # nobody answers the question
+    waiting = asyncio.create_task(refused(s.agent.act("press_key", {"key": "enter"})))
+    await asyncio.sleep(0.05)
+    assert s.questions
+    await s.agent.halt()
+    await waiting
+    await refused(s.agent.act("scroll", {"direction": "up"}))
+    assert s.ran == []
+
+    # A new message stops the old task, resets approval, and late answers of the old task are dropped.
+    order = []
+
+    async def answer(msg):
+        order.append(("start", msg["task"]))
+        while not s.agent.stopped:
+            await asyncio.sleep(0.01)
+        order.append(("end", msg["task"]))
+
+    s.agent.answer = answer
+    await s.agent.handle({"type": "ask", "task": 2, "text": "a", "approval": "once"})
+    await asyncio.sleep(0.03)
+    s.agent.plan = A.Plan({}, [])
+    await s.agent.handle({"type": "ask", "task": 3, "text": "b", "approval": "once"})
+    await asyncio.sleep(0.03)
+    assert order == [("start", 2), ("end", 2), ("start", 3)] and s.agent.plan is None
+    future = asyncio.get_running_loop().create_future()
+    s.agent.pending[99] = future
+    await s.agent.handle({"type": "reply", "task": 2, "id": 99, "text": "응"})
+    assert not future.done()
+    await s.agent.handle({"type": "stop", "task": 2})
+    assert not s.agent.stopped
+    s.agent.pending.clear()
+    await s.agent.halt()
+
+
+def test_risks():
+    button = lambda label: {"element": {"role": "AXButton", "label": label}}
+    kind = lambda *a: [k for k, _ in A.risks(*a)]
+    for label in ("전송", "메시지 보내기", "Send", "Delete file", "게시하기", "결제"):
+        assert kind("click", {}, button(label)) == ["button"], label
+    assert kind("click", {}, button("설정")) == [] and kind("click", {"risky": True}, button("설정")) == ["button"]
+    assert kind("click", {}, button(" ")) == ["coordinate_click"]
+    assert kind("click", {"version": 1, "x": 1, "y": 2}, {}) == ["coordinate_click"]
+    assert kind("click", {}, {"element": {"role": "AXTextArea", "label": ""}}) == []
+    for key in ("enter", "Return", "cmd+enter", "shift+return", "ctrl+m"):
+        assert kind("press_key", {"key": key}, {}) == ["enter"], key
+    for key in ("delete", "cmd+Backspace", "forward_delete"):
+        assert kind("press_key", {"key": key}, {}) == ["delete"], key
+    assert kind("press_key", {"key": "space"}, button("전송")) == ["button"]
+    assert kind("press_key", {"key": "cmd+a"}, {}) == []
+    assert kind("press_key", {"key": "cmd+v"}, {"terminal": True}) == ["terminal_newline"]
+    for newline in "\n\r\u2028":
+        assert kind("type_text", {"text": f"ls{newline}"}, {"terminal": True}) == ["terminal_newline"]
+    assert kind("type_text", {"text": "ls"}, {"terminal": True}) == []
+
+
+def test_small_pieces():
+    assert A.is_yes(" 응 ") and A.is_yes("OK") and not A.is_yes("") and not A.is_yes("응 근데 제목은 바꿔")
+    fake = A.describe("click", {"element": "1:1"}, {"app": DISCORD, "element": {"role": "AXButton", "label": "전송'\n\n진행할까?"}})
+    assert "\n" not in fake
+    assert A.parse(b"{oops") is None and A.parse(b"[1]") is None and A.parse(b'{"type":"stop"}')
+    assert A.check_text({"text": "a\x03\x1b[b\r\nc\td"})["text"] == "a[b\nc\td"
+    env = {"ANTHROPIC_API_KEY": "x", "ANTHROPIC_AUTH_TOKEN": "x", "CLAUDE_CODE_USE_BEDROCK": "1", "PATH": "/bin"}
+    A.drop_other_credentials(env)
+    assert env == {"PATH": "/bin"}
+
+
+if __name__ == "__main__":
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            result = test()
+            if asyncio.iscoroutine(result):
+                asyncio.run(asyncio.wait_for(result, 10))
+            print("ok", name)
