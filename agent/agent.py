@@ -79,6 +79,10 @@ The user may go on working in another app meanwhile. Then everything happens in 
 Pictures and coordinates cannot be clicked there; use element ids, keys and shortcuts such as cmd+t. open_app also works in the background, so the user keeps \
 the app they are in. Pass front=true only when the user asks to see it.
 
+This app itself (its settings, model, approval mode, shortcut, open at login, record of past work) is not on the screen for you. Use the \
+`jjabkydive` tool for it, only when the user's own message asks, and never tell the user to click the menu bar icon instead. When they \
+just want the settings, open the menu.
+
 Being fast. Every tool call costs the user a second and part of their quota, so make few:
 - Use `steps` whenever you already know more than one thing to do on this screen: a whole form (fields, checkboxes and the final \
 button), several items of a list, click plus type. Leave for the next call only what is not on the screen yet, such as the items of \
@@ -126,6 +130,14 @@ MOVE_KEYS = {"up", "down", "left", "right", "home", "end", "page_up", "page_down
 KEYS = {"enter", "tab", "escape", "space", "delete", "forward_delete", *MOVE_KEYS, *"abcdefghijklmnopqrstuvwxyz0123456789/,.-=[]"}
 # Everything with a modifier that is not listed here counts as risky.
 SAFE_COMBOS = {"shift+tab", "cmd+a", "cmd+c", "cmd+v", "cmd+f", "cmd+l", "cmd+t", "cmd+z", "shift+cmd+z"}
+
+# What Claude can do with this app itself. Everything after a colon is a setting.
+OWN = {"history": "작업 기록 열기", "menu": "설정 메뉴 열기", "place": "입력창 위치 처음으로",
+       "model:sonnet": "모델을 Sonnet으로 바꾸기", "model:opus": "모델을 Opus로 바꾸기", "model:haiku": "모델을 Haiku로 바꾸기",
+       "approval:never": "승인을 '묻지 않기'로 바꾸기", "approval:once": "승인을 '위험한 작업만 한 번'으로 바꾸기",
+       "approval:risky": "승인을 '위험한 동작마다'로 바꾸기", "approval:every": "승인을 '모든 동작마다'로 바꾸기",
+       **{f"hotkey:{k}": f"단축키를 {k}로 바꾸기" for k in ("⌥⇧Space", "⌃⇧Space", "⌥Space", "⌃Space")},
+       "login:on": "로그인할 때 자동 실행 켜기", "login:off": "로그인할 때 자동 실행 끄기"}
 
 KINDS = {
     "button": "'{label}' 누르기",
@@ -456,6 +468,23 @@ class Agent:
             self.status("위치 표시하는 중")
             return await self.call("show", {**args, "label": clean(str(args.get("label") or ""), 24)})
 
+    async def own(self, args: dict) -> dict:
+        """This app itself. A setting may switch off the approvals, so with approvals on the user confirms it."""
+        async with self.lock:
+            what = OWN.get(args["do"])
+            if not what:
+                raise Refused(f"do must be one of {list(OWN)}")
+            try:
+                if ":" in args["do"] and self.mode != "never":
+                    await self.ask_user(f"jjabkydive 설정: {what}. 진행할까?")
+                self.status(what)
+                answer = await self.call("own", args)
+            except Refused:
+                self.record("refused", what + " (실행 안 함)")
+                raise
+            self.record("did", what)
+            return answer
+
     async def act(self, name: str, args: dict) -> dict:
         async with self.lock:
             answer = await self.checked(name, args)
@@ -616,6 +645,9 @@ class Agent:
             tool("open_app", "Open an app and make it the target, in the background unless front is true.",
                  schema(["app"], app={**string, "description": "name or bundle id"},
                         front={**boolean, "description": "bring it in front of what the user is doing"}))(wrap(lambda a: self.act("open_app", a))),
+            tool("jjabkydive", "This app itself, the one the user is talking to: open the record of past work (history) or its settings menu "
+                 "(menu), put the bar back in its place, or change a setting. A new model or approval mode counts from the next message.",
+                 schema(["do"], do={"type": "string", "enum": list(OWN)}))(wrap(self.own)),
             tool("propose_plan", "Declare the apps and risky actions of the task. Asks the user when there are risky ones.",
                  schema(["steps", "apps", "risky"], steps={**string, "description": "one or two short sentences"},
                         apps={"type": "array", "items": string},

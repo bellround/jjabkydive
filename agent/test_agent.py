@@ -304,6 +304,21 @@ async def test_search_follows_the_approval_mode():
     assert not allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None))
 
 
+async def test_own_settings():
+    s = Swift("never")
+    await s.agent.own({"do": "model:opus"})
+    assert s.ran == ["own"] and not s.questions
+    assert "must be one of" in await refused(s.agent.own({"do": "approval:off"}))
+    # Claude cannot switch off the approvals by itself.
+    s = Swift("once", [NO, YES])
+    await s.agent.own({"do": "history"})
+    assert s.ran == ["own"] and not s.questions
+    await refused(s.agent.own({"do": "approval:never"}))
+    assert s.ran == ["own"] and "묻지 않기" in s.questions[0]
+    await s.agent.own({"do": "approval:never"})
+    assert s.ran == ["own", "own"]
+
+
 async def test_record():
     with tempfile.TemporaryDirectory() as folder:
         s = Swift("risky", [{"rejected": True}], element={"role": "AXTextArea", "label": "메모"})

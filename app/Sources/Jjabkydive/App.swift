@@ -289,6 +289,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "call":
             guard let id = message["id"] as? Int, let tool = message["tool"] as? String else { return }
             let args = message["args"] as? [String: Any] ?? [:], current = task
+            if tool == "own" {
+                post(own(args["do"] as? String ?? "").merging(["type": "result", "id": id, "task": current]) { $1 })
+                return
+            }
             Actions.queue.async { [self] in
                 var result = actions.run(tool, args, task: current)
                 result.merge(["type": "result", "id": id, "task": current]) { $1 }
@@ -306,6 +310,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: break
         }
     }
+
+    /// What the user asked for about this app itself. agent.py has checked the approval mode.
+    private func own(_ what: String) -> [String: Any] {
+        let parts = what.split(separator: ":", maxSplits: 1).map(String.init), value = parts.count > 1 ? parts[1] : ""
+        var ok = true
+        switch parts.first {
+        case "history": openHistory()
+        // Not from here: an open menu holds up this call, and with it every message, until it closes.
+        case "menu": perform(#selector(openMenu), with: nil, afterDelay: 0.2, inModes: [.common])
+        case "place": resetPlace()
+        case "model" where Self.models.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: "model")
+        case "approval" where Self.modes.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: "mode")
+        case "hotkey" where HotKey.all.contains { $0.name == value }:
+            UserDefaults.standard.set(value, forKey: "hotkey")
+            registerHotKey()
+            ok = hotKeyRef != nil
+        case "login" where ["on", "off"].contains(value):
+            setLogin(value == "on")
+            ok = opensAtLogin == (value == "on")
+        default: ok = false
+        }
+        let now = "Now: model \(model), approval \(mode), shortcut \(hotKey.name), open at login \(opensAtLogin ? "on" : "off")."
+        return ["ok": ok, "text": (ok ? "Done. " : "That did not work. ") + now]
+    }
+
+    @objc private func openMenu() { item.button?.performClick(nil) }
 
     // MARK: Watching the user's own input
 
