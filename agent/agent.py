@@ -475,10 +475,11 @@ class Agent:
             if not what:
                 raise Refused(f"do must be one of {list(OWN)}")
             try:
-                if ":" in args["do"] and self.mode != "never":
+                confirmed = ":" in args["do"] and self.mode != "never"
+                if confirmed:
                     await self.ask_user(f"jjabkydive 설정: {what}. 진행할까?")
                 self.status(what)
-                answer = await self.call("own", args)
+                answer = await self.call("own", {"do": args["do"], "confirmed": confirmed})
             except Refused:
                 self.record("refused", what + " (실행 안 함)")
                 raise

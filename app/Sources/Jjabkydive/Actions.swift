@@ -5,7 +5,7 @@ import Carbon.HIToolbox
 /// What the event tap (main thread) and the action queue both need to know.
 final class Safety {
     private let lock = NSLock()
-    private var _task = 0, _running = false, _needsLook = false, _lastInput = Date.distantPast, _target: pid_t?
+    private var _task = 0, _running = false, _needsLook = false, _lastInput = Date.distantPast, _target: pid_t?, _menuOpen = false
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
@@ -20,6 +20,8 @@ final class Safety {
     func looked() { locked { _needsLook = false } }
     var needsLook: Bool { locked { _needsLook } }
     var quiet: Bool { locked { Date().timeIntervalSince(_lastInput) > 0.7 } }
+    /// Our own menu holds the approval setting, so no key or click of Claude may land in it.
+    var menuOpen: Bool { get { locked { _menuOpen } } set { locked { _menuOpen = newValue } } }
     /// The app Claude works in. What the user does in other apps does not matter.
     var target: pid_t? { get { locked { _target } } set { locked { _target = newValue } } }
     /// For a running task. False when it was stopped meanwhile: a newer task may already have its own target.
@@ -288,8 +290,9 @@ final class Actions {
         }
     }
 
-    private func check(_ task: Int) throws {
+    func check(_ task: Int) throws {
         guard safety.allows(task) else { throw Failure("The user stopped this task.") }
+        guard !safety.menuOpen else { throw Failure("The user has the menu of jjabkydive open. Stop here and tell them what is left.") }
     }
 
     /// macOS sometimes asks again whether we may record the screen. That is not the user leaving the app.

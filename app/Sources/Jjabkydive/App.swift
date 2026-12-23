@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var task = 0, busy = false
     private var approval: Int? { didSet { view.asking = approval != nil } }  // id of the question waiting for an answer
     private var usage = ""
+    private var menuWanted = false  // opened when the task is over, so nothing Claude still does can land in it
     private var answering = false  // the box holds Claude's text and it is still growing
 
     private static let modes = [("never", "묻지 않기"), ("once", "위험한 작업만 한 번"), ("risky", "위험한 동작마다"), ("every", "모든 동작마다")]
@@ -143,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         actions.safety.block()  // the old task must not act any more, whatever Python does
         task += 1
+        menuWanted = false
         let front = NSWorkspace.shared.frontmostApplication
         let drawnOn = Drawing.areas(strokes).map(Self.window(under:))
         let target = drawnOn.first.flatMap { $0 }.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? front
@@ -234,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func finish() {
         actions.safety.block()
         busy = false
+        menuWanted = false
         approval = nil
         answering = false
         view.status = ""
@@ -290,7 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let id = message["id"] as? Int, let tool = message["tool"] as? String else { return }
             let args = message["args"] as? [String: Any] ?? [:], current = task
             if tool == "own" {
-                post(own(args["do"] as? String ?? "").merging(["type": "result", "id": id, "task": current]) { $1 })
+                post(own(args["do"] as? String ?? "", confirmed: args["confirmed"] as? Bool ?? false).merging(["type": "result", "id": id, "task": current]) { $1 })
                 return
             }
             Actions.queue.async { [self] in
@@ -302,7 +305,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             finish()
             show(message["message"] as? String ?? "알 수 없는 오류")
         case "done":
+            let opensMenu = menuWanted
             finish()
+            // Not from here: an open menu holds up this call, and with it every message, until it closes.
+            if opensMenu { perform(#selector(openMenu), with: nil, afterDelay: 0.2, inModes: [.common]) }
             view.finished = true
             show(view.answer.isEmpty ? "끝났어." : view.answer)
             NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
@@ -311,14 +317,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// What the user asked for about this app itself. agent.py has checked the approval mode.
-    private func own(_ what: String) -> [String: Any] {
+    /// What the user asked for about this app itself. The mode may have changed since the task began, so it is checked here again.
+    private func own(_ what: String, confirmed: Bool) -> [String: Any] {
+        if what.contains(":"), mode != "never", !confirmed {
+            return ["ok": false, "text": "The user turned approvals on meanwhile. Ask them to say it again."]
+        }
         let parts = what.split(separator: ":", maxSplits: 1).map(String.init), value = parts.count > 1 ? parts[1] : ""
         var ok = true
         switch parts.first {
         case "history": openHistory()
-        // Not from here: an open menu holds up this call, and with it every message, until it closes.
-        case "menu": perform(#selector(openMenu), with: nil, afterDelay: 0.2, inModes: [.common])
+        case "menu":
+            menuWanted = true
+            return ["ok": true, "text": "The menu opens as soon as you have answered."]
         case "place": resetPlace()
         case "model" where Self.models.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: "model")
         case "approval" where Self.modes.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: "mode")
@@ -335,7 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return ["ok": ok, "text": (ok ? "Done. " : "That did not work. ") + now]
     }
 
-    @objc private func openMenu() { item.button?.performClick(nil) }
+    @objc private func openMenu() { if !busy { item.button?.performClick(nil) } }
 
     // MARK: Watching the user's own input
 
@@ -396,6 +406,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             show("단축키 \(hotKey.name)를 쓸 수 없어. 메뉴바에서 다른 걸 골라줘.")
         }
     }
+
+    func menuWillOpen(_ menu: NSMenu) { actions.safety.menuOpen = true }
+    func menuDidClose(_ menu: NSMenu) { actions.safety.menuOpen = false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -459,6 +472,12 @@ func selfCheck() {
     func fails(_ body: () throws -> Void) -> Bool { do { try body(); return false } catch { return true } }
     expect(Screen.isRepeated("회의 시간", in: "박지훈 회의 시간 변경") && !Screen.isRepeated("삭제", in: "박지훈") && !Screen.isRepeated("박지훈", in: ""),
            "text already in its table cell is listed once")
+    let actions = Actions()
+    actions.safety.begin(1)
+    actions.safety.menuOpen = true
+    expect((try? actions.check(1)) == nil, "nothing is done while the own menu is open")
+    actions.safety.menuOpen = false
+    expect((try? actions.check(1)) != nil, "and it goes on after that")
     let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
     let retina = ShotMap(window: CGRect(x: 100, y: 50, width: 400, height: 300), display: main, backing: 2)
     expect(retina.scale == 2 && retina.point(x: 200, y: 100) == CGPoint(x: 200, y: 100), "retina: small window keeps full detail")
