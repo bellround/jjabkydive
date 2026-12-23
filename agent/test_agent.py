@@ -64,6 +64,14 @@ async def test_once_mode():
     assert s.ran == ["type_text"]
 
 
+async def test_show_never_asks():
+    s = Swift("every", element={"role": "AXButton", "label": "전송"})
+    await s.agent.show({"element": "1:1", "label": "여기"})
+    assert s.ran == ["show"] and not s.questions
+    await s.agent.halt()
+    await refused(s.agent.show({"element": "1:1"}))
+
+
 async def test_other_app_needs_a_question():
     s = Swift(replies=[NO])
     await refused(s.agent.propose(plan(["Discord", "Notion"])))

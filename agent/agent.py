@@ -35,6 +35,12 @@ Seeing:
 - `screenshot` costs much more of the user's quota. Use it only when the text is not enough (canvas apps, images, layout).
 - Only look when the request needs the screen.
 
+Showing:
+- When the user asks where something is, what to press, or how to do something themselves, use `show` to circle it on their \
+screen, and answer in one short sentence. Do not click it for them.
+- Prefer element ids; use screenshot coordinates of the exact centre only when there is no id. Give a short label.
+- For several steps, circle only what is on the screen now, labelled "1. ...", "2. ...", at most 4.
+
 Acting:
 - The point of this app is working in place. When asked to write, draft, fill in or change something, do it in the target app, \
 not in the chat. A draft means: type it there and do not submit.
@@ -285,6 +291,11 @@ class Agent:
             self.status("화면 보는 중" if name == "look" else "화면 찍는 중")
             return await self.call(name, {})
 
+    async def show(self, args: dict) -> dict:
+        async with self.lock:
+            self.status("위치 표시하는 중")
+            return await self.call("show", {**args, "label": clean(str(args.get("label") or ""), 24)})
+
     async def act(self, name: str, args: dict) -> dict:
         async with self.lock:
             info = (await self.call("describe", {"tool": name, **args}))["info"]
@@ -356,6 +367,10 @@ class Agent:
         tools = [
             tool("look", "Read the target window as text with element ids.", schema())(wrap(lambda a: self.read("look"))),
             tool("screenshot", "Picture of the target window. Expensive.", schema())(wrap(lambda a: self.read("screenshot"))),
+            tool("show", "Draw a circle on the user's screen around an element, or around a point of a screenshot. Does not click.",
+                 schema(element={**string, "description": "id such as 12:7"}, version={**number, "description": "screenshot version"},
+                        x=number, y=number, label={**string, "description": "a few words, in the user's language"},
+                        ))(wrap(lambda a: self.show(check_click(a)))),
             tool("click", "Click an element by id, or a point of a screenshot by its version and pixel x, y.",
                  schema(element={**string, "description": "id such as 12:7"}, version={**number, "description": "screenshot version"},
                         x=number, y=number, double=boolean, **risky))(wrap(lambda a: self.act("click", check_click(a)))),

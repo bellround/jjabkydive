@@ -35,6 +35,7 @@ final class Actions {
     var chatIsKey: () -> Bool = { false }
     var chatHasDraft: () -> Bool = { false }
     var tapWorks: () -> Bool = { false }
+    var mark: (CGRect, String) -> Void = { _, _ in }
 
     // ponytail: IDEs count as terminals everywhere, since their editor and built-in terminal can't be told apart reliably
     private static let terminals = ["com.googlecode.iterm2", "com.apple.terminal", "com.mitchellh.ghostty", "dev.warp", "net.kovidgoyal.kitty",
@@ -52,6 +53,9 @@ final class Actions {
                 safety.looked()
                 let shot = try screen.screenshot()
                 return ["ok": true, "text": shot.text, "image": shot.jpeg]
+            case "show":
+                try show(args, task)
+                return ["ok": true, "text": "The circle is on the screen. It goes away when the user clicks or scrolls."]
             case "describe":
                 return ["ok": true, "info": try describe(args)]
             case "resolve_app":
@@ -64,6 +68,30 @@ final class Actions {
         } catch {
             return ["ok": false, "text": error.localizedDescription]
         }
+    }
+
+    /// Points at something without touching the app.
+    private func show(_ args: [String: Any], _ task: Int) throws {
+        guard Self.frontmost() == (try screen.requireTarget().processIdentifier) else {
+            throw Failure("The user is in another app now, so the circle would be in the wrong place.")
+        }
+        let frame: CGRect
+        if let id = args["element"] as? String {
+            let node = try screen.versions.element(id)
+            guard node.element.role == node.role, node.element.label == node.label, let now = node.element.frame else { throw Versions<Node>.stale }
+            frame = now
+        } else {
+            guard let version = args["version"] as? Int, let x = args["x"] as? Double, let y = args["y"] as? Double else {
+                throw Failure("Give an element id, or version, x and y.")
+            }
+            frame = CGRect(origin: try screen.point(version: version, x: x, y: y), size: .zero)
+        }
+        // Menus reach outside the window, so any visible screen is fine.
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
+        CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 16, &displays, &count)
+        guard count > 0 else { throw Failure("That is not visible right now. It has to be scrolled into view first.") }
+        try check(task)
+        DispatchQueue.main.sync { mark(frame, args["label"] as? String ?? "") }
     }
 
     // MARK: Describing, so the approval question uses real names

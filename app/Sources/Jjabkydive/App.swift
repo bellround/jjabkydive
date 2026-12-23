@@ -25,7 +25,7 @@ struct HotKey {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let panels = Panels(), bridge = Bridge(), actions = Actions()
+    private let panels = Panels(), marks = Marks(), bridge = Bridge(), actions = Actions()
     private var item: NSStatusItem!
     private var tap: CFMachPort?
     private var hotKeyRef: EventHotKeyRef?
@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.passThrough = { [panels] in panels.passThrough = $0 }
         actions.chatIsKey = { [panels] in panels.bar.isKeyWindow }
         actions.chatHasDraft = { [panels] in panels.bar.isKeyWindow && !panels.model.draft.isEmpty }
+        actions.mark = { [marks] in marks.add($0, label: $1) }
         actions.tapWorks = { [weak self] in self?.startTap() ?? false }
 
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -102,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func send(_ text: String) {
         view.answer = ""
         view.finished = false
+        marks.clear()
         if let id = approval {
             approval = nil
             work("확인했어")
@@ -149,10 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             post(["type": "reply", "id": id, "task": task, "rejected": true])
         } else if busy {
             finish()
+            marks.clear()
             show("멈췄어.")
             post(["type": "stop", "task": task])
             task += 1  // whatever still arrives belongs to the past
-        } else if panels.box.isVisible {
+        } else if marks.isShowing || panels.box.isVisible {
+            marks.clear()
             panels.hideBox()
         } else {
             panels.bar.orderOut(nil)

@@ -11,7 +11,7 @@ ChatGPT에는 Skydive(화면을 보고 직접 조작하는 오버레이)가 있�
 - 대상: 브라우저, 개발 도구, 문서/메신저, Figma 등
 - Swift + Python. API 키 없이 Claude 요금제(현재 Pro)만 사용. 본인만 사용
 
-**v1 제외:** 음성, 화면에 그리기, 백그라운드 창 조작, 작업 기록 저장, 배포/자동 업데이트
+**v1 제외:** 음성, 백그라운드 창 조작, 작업 기록 저장, 배포/자동 업데이트
 
 ## 알고 시작할 제약
 
@@ -69,7 +69,7 @@ Xcode 없이 Command Line Tools만 있어서 SwiftPM + 스크립트로 `.app`을
 - 모델 기본값 `sonnet`, effort `low`. 모델은 설정에서 변경 가능. `max_turns`로 무한 반복을 막는다.
 
 **도구**
-- 보기(승인 불필요): `look`(텍스트 트리), `screenshot`(현재 창만)
+- 보기(승인 불필요): `look`(텍스트 트리), `screenshot`(현재 창만), `show`(위치에 동그라미 표시)
 - 조작: `click`(요소 번호 또는 좌표), `type_text`, `press_key`, `scroll`, `open_app`
 - 승인: `propose_plan {steps, apps, risky}` (할 일, 사용할 앱, 위험 동작 목록). `risky`는 글이 아니라 `{앱, 동작 종류, 버튼 이름}` 형식
 - 조작 도구는 실행 후 바뀐 화면의 텍스트 트리를 함께 돌려준다. 다시 보는 왕복을 줄여 속도와 한도를 아낀다.
