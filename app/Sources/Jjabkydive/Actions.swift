@@ -53,7 +53,12 @@ final class Actions {
                 return ["ok": true, "text": try screen.look()]
             case "screenshot":
                 forgetAfterIntervention()
-                let shot = try screen.screenshot()
+                var part: (Int, CGRect)?
+                if let version = args["version"] as? Int, let x = args["x"] as? Double, let y = args["y"] as? Double,
+                   let width = args["width"] as? Double, let height = args["height"] as? Double {
+                    part = (version, CGRect(x: x, y: y, width: width, height: height))
+                }
+                let shot = try screen.screenshot(part: part)
                 return ["ok": true, "text": shot.text, "image": shot.jpeg]
             case "show":
                 try show(args, task)
@@ -63,7 +68,7 @@ final class Actions {
             case "resolve_app":
                 return ["ok": true, "info": ["app": try Self.find(args["app"] as? String ?? "").info]]
             default:
-                return ["ok": true, "text": try act(tool, args, task: task)]
+                return try act(tool, args, task: task).merging(["ok": true]) { $1 }
             }
         } catch let failure as Failure {
             return ["ok": false, "text": failure.text]
@@ -114,7 +119,7 @@ final class Actions {
         if tool == "click", let id = args["element"] as? String {
             let node = try screen.versions.element(id)
             info["element"] = ["role": node.role, "label": node.label]
-        } else if tool == "press_key" || tool == "type_text" {
+        } else if ["press_key", "press_keys", "type_text"].contains(tool ?? "") {
             let focus = focusNode(target)
             if focus?.element != seenFocus?.element { focusChanges += 1 }
             seenFocus = focus
@@ -131,7 +136,7 @@ final class Actions {
 
     // MARK: Acting
 
-    private func act(_ tool: String, _ args: [String: Any], task: Int) throws -> String {
+    private func act(_ tool: String, _ args: [String: Any], task: Int) throws -> [String: Any] {
         // 1. Stopped, paused, or looking at an old screen?
         guard DispatchQueue.main.sync(execute: tapWorks) else {
             throw Failure("Esc-to-stop is not available, so acting is off. Tell the user to turn on Accessibility for Jjabkydive.")
@@ -163,16 +168,43 @@ final class Actions {
             let (code, flags) = try Self.keyCode(combo)
             try requireFocus(secureAllowed: [kVK_Tab, kVK_Return, kVK_Escape].contains(code))
             try key(code, flags, task)
+        case "press_keys": try pressKeys(args["keys"] as? [String] ?? [], task)
         case "scroll": try scroll(args, task)
         case "open_app": note = try open(args["app"] as? String ?? "", task)
         default: throw Failure("Unknown tool \(tool).")
         }
         screen.invalidate()
-        Thread.sleep(forTimeInterval: 0.35)
+        let then = args["then"] as? String ?? "text"
+        Thread.sleep(forTimeInterval: then == "text" ? 0.35 : 0.12)
         try check(task)
         // If the user stepped in meanwhile, keep it that way: Claude must look by itself.
-        if safety.needsLook { return note + " The user stepped in; call look before the next action." }
-        return note + "\n" + ((try? screen.look()) ?? "The screen could not be read; call look.")
+        if safety.needsLook { return ["text": note + " The user stepped in; call look before the next action."] }
+        switch then {
+        case "nothing": return ["text": note]
+        case "screenshot":
+            guard let shot = try? screen.screenshotAgain() else { return ["text": note + " The picture could not be taken; call screenshot."] }
+            return ["text": note + "\n" + shot.text, "image": shot.jpeg]
+        default: return ["text": note + "\n" + ((try? screen.look()) ?? "The screen could not be read; call look.")]
+        }
+    }
+
+    /// Many keys in one go. Every one is checked, since earlier ones may have moved the focus or the user may step in.
+    private func pressKeys(_ combos: [String], _ task: Int) throws {
+        let codes = try combos.map(Self.keyCode)
+        let harmless = [kVK_Tab, kVK_Return, kVK_Escape]
+        guard let first = codes.first else { throw Failure("No keys given.") }
+        try requireFocus(secureAllowed: harmless.contains(first.0))
+        for (index, (code, flags)) in codes.enumerated() {
+            if index > 0 {
+                Thread.sleep(forTimeInterval: 0.04)
+                guard !safety.needsLook else { throw Failure("The user stepped in after \(index) keys. Look again first.") }
+                try requireFront()
+                if !harmless.contains(code), screen.focused()?.isSecure == true {
+                    throw Failure("Stopped after \(index) keys: this is a password field. The user has to type it.")
+                }
+            }
+            try key(code, flags, task)
+        }
     }
 
     private func check(_ task: Int) throws {

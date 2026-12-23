@@ -10,10 +10,20 @@ struct ShotMap: Equatable {
     let region: CGRect  // part of the screen in the picture
     let scale: CGFloat  // picture pixels per screen point
 
-    init(window: CGRect, display: CGRect, backing: CGFloat, longest: CGFloat = 1280) {
+    init(window: CGRect, display: CGRect, backing: CGFloat, longest: CGFloat = 1280, crop: (region: CGRect, scale: CGFloat)? = nil) {
         self.window = window
-        region = window.intersection(display)
-        scale = min(backing, longest / max(region.width, region.height, 1))
+        let visible = window.intersection(display)
+        region = crop.map { visible.intersection($0.region) } ?? visible
+        scale = min(backing, crop?.scale ?? longest / max(visible.width, visible.height, 1))
+    }
+
+    /// Part of this picture, given in its pixels. Small parts are shown a little larger.
+    func crop(_ part: CGRect) throws -> (region: CGRect, scale: CGFloat) {
+        let inside = part.intersection(CGRect(origin: .zero, size: pixels))
+        guard !inside.isNull, inside.width >= 20, inside.height >= 20 else { throw Failure("That region is empty or too small.") }
+        let area = CGRect(x: region.minX + inside.minX / scale, y: region.minY + inside.minY / scale,
+                          width: inside.width / scale, height: inside.height / scale)
+        return (area, max(scale, 640 / max(area.width, area.height)))
     }
 
     var pixels: CGSize { CGSize(width: (region.width * scale).rounded(), height: (region.height * scale).rounded()) }
@@ -134,6 +144,7 @@ final class Screen {
 
     var target: NSRunningApplication?
     private(set) var versions = Versions<Node>()
+    private var lastCrop: (region: CGRect, scale: CGFloat)?  // what `then: screenshot` shows again
     private var pictures: [Int: CGImage] = [:]  // what Claude saw, by screenshot version
     private var awake: Set<pid_t> = []
 
@@ -265,8 +276,17 @@ final class Screen {
         }
     }
 
-    func screenshot(strokes: [[CGPoint]] = []) throws -> (text: String, jpeg: String) {
-        let (map, image) = try capture()
+    /// `part` is a region of an earlier screenshot in its pixels; without it, the whole window.
+    func screenshot(strokes: [[CGPoint]] = [], part: (version: Int, area: CGRect)? = nil) throws -> (text: String, jpeg: String) {
+        lastCrop = try part.map { try versions.shot($0.version).crop($0.area) }
+        return try shoot(strokes)
+    }
+
+    /// The same view as the last screenshot.
+    func screenshotAgain() throws -> (text: String, jpeg: String) { try shoot([]) }
+
+    private func shoot(_ strokes: [[CGPoint]]) throws -> (text: String, jpeg: String) {
+        let (map, image) = try capture(lastCrop)
         let shown = strokes.isEmpty ? image : Drawing.paint(strokes, on: image, map) ?? image
         guard let jpeg = NSBitmapImageRep(cgImage: shown).representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
             throw Failure("Could not encode the screenshot.")
@@ -280,7 +300,7 @@ final class Screen {
     func point(version: Int, x: Double, y: Double) throws -> CGPoint {
         let map = try versions.shot(version)
         guard let point = map.point(x: x, y: y) else { throw Failure("That point is outside the screenshot.") }
-        let (nowMap, now) = try capture()
+        let (nowMap, now) = try capture((map.region, map.scale))
         guard nowMap == map, let before = pictures[version], Self.samePatch(before, now, x: x, y: y) else {
             throw Failure("The picture around that point has changed. Take a new screenshot.")
         }
@@ -318,7 +338,7 @@ final class Screen {
         }
     }
 
-    private func capture() throws -> (ShotMap, CGImage) {
+    private func capture(_ crop: (region: CGRect, scale: CGFloat)?) throws -> (ShotMap, CGImage) {
         let target = try requireTarget()
         guard CGPreflightScreenCaptureAccess() else {
             throw Failure("Screen Recording permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 Jjabkydive를 켜고 앱을 다시 실행해줘.")
@@ -335,7 +355,8 @@ final class Screen {
                 else { throw Failure("The window is not visible on any screen.") }
                 // Only the target app is in the picture, so the chat window and other apps never are.
                 let filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
-                let map = ShotMap(window: frame, display: display.frame, backing: CGFloat(filter.pointPixelScale))
+                let map = ShotMap(window: frame, display: display.frame, backing: CGFloat(filter.pointPixelScale), crop: crop)
+                guard map.region.width >= 1, map.region.height >= 1 else { throw Failure("That part of the window is not visible any more.") }
                 let config = SCStreamConfiguration()
                 config.sourceRect = map.region.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
                 config.width = Int(map.pixels.width)

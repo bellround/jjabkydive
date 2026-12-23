@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKeyRef: EventHotKeyRef?, drawKeyRef: EventHotKeyRef?
     private var task = 0, busy = false
     private var approval: Int? { didSet { view.asking = approval != nil } }  // id of the question waiting for an answer
+    private var usage = ""
     private var answering = false  // the box holds Claude's text and it is still growing
 
     private static let modes = [("never", "묻지 않기"), ("once", "위험한 작업만 한 번"), ("risky", "위험한 동작마다"), ("every", "모든 동작마다")]
@@ -267,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 answering = true
             }
         case "status": work(text)
+        case "usage": usage = text
         case "approve":
             guard let id = message["id"] as? Int else { return }
             approval = id
@@ -363,6 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("화면에 그리기 (⌥⇧D)", to: menu, #selector(toggleDrawing))
         add("위치 처음으로", to: menu, #selector(resetPlace))
         add("새 대화", to: menu, #selector(newChat))
+        if !usage.isEmpty { menu.addItem(withTitle: usage, action: nil, keyEquivalent: "") }
         menu.addItem(.separator())
         let modes = submenu("승인"), models = submenu("모델"), keys = submenu("단축키")
         for (id, title) in Self.modes { add(title, to: modes, #selector(pickMode), id, on: id == mode) }
@@ -413,6 +416,12 @@ func selfCheck() {
     let split = ShotMap(window: CGRect(x: -100, y: 0, width: 500, height: 500), display: main, backing: 1)
     expect(split.point(x: 0, y: 0) == CGPoint(x: 0, y: 0), "window across two displays maps from the visible part")
     expect(retina.point(x: 801, y: 0) == nil, "point outside the picture")
+    let part = try! big.crop(CGRect(x: 640, y: 100, width: 200, height: 400))
+    let zoomed = ShotMap(window: main, display: main, backing: 2, crop: part)
+    let there = big.point(x: 640, y: 100)!, same = zoomed.point(x: 0, y: 0)!
+    expect(abs(there.x - same.x) < 0.01 && abs(there.y - same.y) < 0.01 && zoomed.pixels.height == 640
+        && ShotMap(window: main, display: main, backing: 2, crop: (zoomed.region, zoomed.scale)) == zoomed && fails { _ = try big.crop(.zero) },
+        "part of a screenshot maps to the same place")
 
     let mark = Drawing.areas([[CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 160)], [CGPoint(x: 5, y: 5)]])
     expect(mark == [CGRect(x: 100, y: 100, width: 100, height: 60), CGRect(x: -7, y: -7, width: 24, height: 24)], "drawn areas")
