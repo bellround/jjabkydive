@@ -168,7 +168,8 @@ final class Screen {
         if isElectron || isChromium { Thread.sleep(forTimeInterval: 1) }
     }
 
-    func look() throws -> String {
+    /// With `marks`, lists only what the user drew around.
+    func look(within marks: [CGRect]? = nil) throws -> String {
         let target = try requireTarget()
         wake(target)
         let window = try self.window()
@@ -192,7 +193,8 @@ final class Screen {
 
             var named = insideNamed
             let isText = role == kAXStaticTextRole
-            if Self.named.contains(role) || Self.editable.contains(role) || Self.other.contains(role), !(insideNamed && isText) {
+            let wanted = marks.map { Self.marked(frame, by: $0) } ?? true
+            if wanted, Self.named.contains(role) || Self.editable.contains(role) || Self.other.contains(role), !(insideNamed && isText) {
                 let label = element.label
                 var line = role.dropFirst(2).lowercased()
                 if !label.isEmpty { line += " \"\(Self.short(label, isText ? 600 : 160))\"" }
@@ -226,13 +228,25 @@ final class Screen {
         var text = "app: \(target.localizedName ?? "?")\nwindow: \(Self.short(window.label, 200))\nscreen version: \(version)\n"
         text += lines.map { $0.replacingOccurrences(of: "\u{1}", with: "\(version):") }.joined(separator: "\n")
         if cut { text += "\n(cut: more on screen than fits; scroll or take a screenshot)" }
-        if nodes.count < 5 { text += "\n(This app exposes little text. A screenshot may help.)" }
+        if nodes.count < 5, marks == nil { text += "\n(This app exposes little text. A screenshot may help.)" }
         return text
     }
 
-    func screenshot() throws -> (text: String, jpeg: String) {
+    static func marked(_ frame: CGRect?, by marks: [CGRect]) -> Bool {
+        guard let frame, frame.width > 0, frame.height > 0 else { return false }
+        let size = frame.width * frame.height
+        return marks.contains { mark in
+            let shared = frame.intersection(mark)
+            guard !shared.isNull else { return false }
+            let overlap = shared.width * shared.height, area = mark.width * mark.height
+            return overlap > size * 0.4 || (overlap > area * 0.5 && size < area * 10)  // inside it, or a bigger text it lies on
+        }
+    }
+
+    func screenshot(strokes: [[CGPoint]] = []) throws -> (text: String, jpeg: String) {
         let (map, image) = try capture()
-        guard let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
+        let shown = strokes.isEmpty ? image : Drawing.paint(strokes, on: image, map) ?? image
+        guard let jpeg = NSBitmapImageRep(cgImage: shown).representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
             throw Failure("Could not encode the screenshot.")
         }
         let version = versions.add { _ in .shot(map) }

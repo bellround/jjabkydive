@@ -5,6 +5,7 @@ final class PanelModel: ObservableObject {
     @Published var draft = ""
     @Published var answer = ""
     @Published var status = ""
+    @Published var drawing = false
     @Published var asking = false  // the answer is an approval question
     @Published var finished = false  // a finished answer is read from the top
     var onSend: (String) -> Void = { _ in }
@@ -245,7 +246,7 @@ struct CommandView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             if model.draft.isEmpty {
-                Text("무엇을 도와줄까?").foregroundStyle(.secondary).font(.system(size: 15)).allowsHitTesting(false)
+                Text(model.drawing ? "화면에 그리고 물어봐" : "무엇을 도와줄까?").foregroundStyle(.secondary).font(.system(size: 15)).allowsHitTesting(false)
             }
             CommandInput(model: model, height: $inputHeight).frame(height: inputHeight)
         }

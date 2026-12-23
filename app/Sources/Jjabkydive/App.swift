@@ -25,10 +25,10 @@ struct HotKey {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let panels = Panels(), marks = Marks(), bridge = Bridge(), actions = Actions()
+    private let panels = Panels(), marks = Marks(), drawing = Drawing(), bridge = Bridge(), actions = Actions()
     private var item: NSStatusItem!
     private var tap: CFMachPort?
-    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyRef: EventHotKeyRef?, drawKeyRef: EventHotKeyRef?
     private var task = 0, busy = false
     private var approval: Int? { didSet { view.asking = approval != nil } }  // id of the question waiting for an answer
     private var answering = false  // the box holds Claude's text and it is still growing
@@ -65,12 +65,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.tapWorks = { [weak self] in self?.startTap() ?? false }
 
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
-            Unmanaged<AppDelegate>.fromOpaque(me!).takeUnretainedValue().toggle()
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, me in
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &id)
+            let app = Unmanaged<AppDelegate>.fromOpaque(me!).takeUnretainedValue()
+            id.id == 2 ? app.toggleDrawing() : app.toggle()
             return noErr
         }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil)
         registerHotKey()
+        let drawID = EventHotKeyID(signature: 0x6A6A6162, id: 2)
+        let drawFailed = RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(optionKey | shiftKey), drawID, GetApplicationEventTarget(), 0, &drawKeyRef) != noErr
         panels.openBar()
+        if drawFailed { show("그리기 단축키 ⌥⇧D를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
         askPermissions()
         _ = startTap()
     }
@@ -107,6 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.answer = ""
         view.finished = false
         marks.clear()
+        let strokes = drawing.strokes
+        stopDrawing()
         if let id = approval {
             approval = nil
             work("확인했어")
@@ -115,7 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         actions.safety.block()  // the old task must not act any more, whatever Python does
         task += 1
-        let target = NSWorkspace.shared.frontmostApplication
+        let front = NSWorkspace.shared.frontmostApplication
+        let target = strokes.isEmpty ? front : Self.app(under: Drawing.areas(strokes)[0]) ?? front
+        if target != front { target?.activate() }
         busy = true
         work("생각 중")
         let current = task, mode = mode, model = model
@@ -123,13 +134,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             actions.screen.target = target
             actions.screen.invalidate()
             let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
+            let circled = strokes.isEmpty ? nil : circled(strokes)
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
                 actions.safety.begin(current)
-                post(["type": "ask", "task": current, "text": text, "app": target?.localizedName ?? "", "window": title,
-                      "approval": mode, "model": model])
+                var ask: [String: Any] = ["type": "ask", "task": current, "text": text, "app": target?.localizedName ?? "", "window": title,
+                                          "approval": mode, "model": model]
+                ask["circled"] = circled
+                post(ask)
             }
         }
+    }
+
+    /// What the user drew around: the elements there, and a picture with the drawing on it.
+    private func circled(_ strokes: [[CGPoint]]) -> [String: Any] {
+        var text = "", image: String?
+        do { text = try actions.screen.look(within: Drawing.areas(strokes)) } catch { text = (error as? Failure)?.text ?? error.localizedDescription }
+        do {
+            let shot = try actions.screen.screenshot(strokes: strokes)
+            text += "\n" + shot.text
+            image = shot.jpeg
+        } catch { text += "\nNo picture: " + ((error as? Failure)?.text ?? error.localizedDescription) }
+        var result: [String: Any] = ["text": text]
+        result["image"] = image
+        return result
+    }
+
+    /// The app whose window is on top at the middle of the drawing.
+    private static func app(under area: CGRect) -> NSRunningApplication? {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for window in windows where window[kCGWindowLayer as String] as? Int == 0 {
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: bounds),
+                  frame.contains(CGPoint(x: area.midX, y: area.midY)) else { continue }
+            return NSRunningApplication(processIdentifier: pid)
+        }
+        return nil
+    }
+
+    // MARK: Drawing by the user
+
+    @objc private func toggleDrawing() {
+        if drawing.isActive { stopDrawing(); return }
+        guard approval == nil else { NSSound.beep(); return }  // answer the question first
+        if busy { escape() }  // Claude must not click into the drawing
+        marks.clear()
+        panels.hideBox()
+        drawing.begin()
+        view.drawing = true
+        panels.openBar()  // typing and Esc work right away
+    }
+
+    private func stopDrawing() {
+        drawing.end()
+        view.drawing = false
     }
 
     private func post(_ message: [String: Any]) {
@@ -148,7 +206,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func escape() {
-        if let id = approval {
+        if drawing.isActive {
+            stopDrawing()
+        } else if let id = approval {
             approval = nil
             show("거절했어.")
             post(["type": "reply", "id": id, "task": task, "rejected": true])
@@ -277,6 +337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         add("입력창 열기", to: menu, #selector(openBar))
         add("마지막 답변 다시 보기", to: menu, #selector(showAgain))
+        add("화면에 그리기 (⌥⇧D)", to: menu, #selector(toggleDrawing))
         add("위치 처음으로", to: menu, #selector(resetPlace))
         add("새 대화", to: menu, #selector(newChat))
         menu.addItem(.separator())
@@ -300,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func newChat() {
         finish()
+        stopDrawing()
         task += 1
         view.answer = ""
         panels.hideBox()
@@ -326,6 +388,12 @@ func selfCheck() {
     let split = ShotMap(window: CGRect(x: -100, y: 0, width: 500, height: 500), display: main, backing: 1)
     expect(split.point(x: 0, y: 0) == CGPoint(x: 0, y: 0), "window across two displays maps from the visible part")
     expect(retina.point(x: 801, y: 0) == nil, "point outside the picture")
+
+    let mark = Drawing.areas([[CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 160)], [CGPoint(x: 5, y: 5)]])
+    expect(mark == [CGRect(x: 100, y: 100, width: 100, height: 60), CGRect(x: -7, y: -7, width: 24, height: 24)], "drawn areas")
+    expect(Screen.marked(CGRect(x: 120, y: 110, width: 50, height: 20), by: mark) && Screen.marked(CGRect(x: 50, y: 90, width: 300, height: 100), by: mark)
+        && !Screen.marked(CGRect(x: 0, y: 0, width: 1500, height: 900), by: mark) && !Screen.marked(CGRect(x: 300, y: 300, width: 50, height: 20), by: mark),
+        "finds what was circled, not the whole window")
 
     var versions = Versions<String>()
     let tree = versions.add { _ in .tree([7: "button"]) }
