@@ -789,6 +789,8 @@ final class Actions {
     private func open(_ wanted: String, front: Bool, _ task: Int) throws -> String {
         let app = try Self.find(wanted)
         try check(task)
+        // A visit watches the new app before it is the target. However this ends, both have to be the same app again.
+        defer { if let now = screen.target { _ = safety.retarget(now.processIdentifier, task) } }
         if front, isAway { try prepareVisit(app.bundle, task) }
         // Opening an app that is already there could pull its window, or the user, to another desktop.
         if !front, let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle).first(where: { $0.isFinishedLaunching }) {
@@ -814,7 +816,6 @@ final class Actions {
                 return "\(app.name) is now the target."
             }
         }
-        if let old = screen.target { _ = safety.retarget(old.processIdentifier, task) }
         throw Failure("\(app.name) did not open. The target did not change.")
     }
 }
