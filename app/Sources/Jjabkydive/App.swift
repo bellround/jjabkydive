@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var tap: CFMachPort?
     private var hotKeyRef: EventHotKeyRef?
     private var task = 0, busy = false
-    private var approval: Int?  // id of the question waiting for an answer
+    private var approval: Int? { didSet { view.asking = approval != nil } }  // id of the question waiting for an answer
     private var answering = false  // the box holds Claude's text and it is still growing
 
     private static let modes = [("once", "작업 시작 때 한 번"), ("risky", "위험한 것만"), ("every", "매번")]
@@ -167,6 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func receive(_ message: [String: Any]) {
         guard let type = message["type"] as? String, message["task"] as? Int == task, busy else { return }
         let text = message["text"] as? String ?? ""
+        // Nothing may replace or extend a question the user is about to answer.
+        if approval != nil, type == "delta" || type == "status" { return }
         switch type {
         case "delta":
             view.status = ""

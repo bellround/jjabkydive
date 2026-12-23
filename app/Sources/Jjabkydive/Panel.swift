@@ -5,6 +5,7 @@ final class PanelModel: ObservableObject {
     @Published var draft = ""
     @Published var answer = ""
     @Published var status = ""
+    @Published var asking = false  // the answer is an approval question
     @Published var finished = false  // a finished answer is read from the top
     var onSend: (String) -> Void = { _ in }
     var onEscape: () -> Void = {}
@@ -84,7 +85,7 @@ final class Panels {
 
     init() {
         bar.fill(CommandView(model: model) { [bar] in bar.grow(to: $0) })
-        box.fill(AnswerView(model: model) { [box] in box.grow(to: $0) })
+        box.fill(AnswerView(model: model, maxHeight: { [box] in box.maxHeight }) { [box] in box.grow(to: $0) })
         bar.onMove = { [weak self] in
             guard let self else { return }
             self.box.corner = NSPoint(x: self.bar.corner.x, y: self.bar.frame.minY - 10)
@@ -182,7 +183,11 @@ struct CommandView: View {
 
 struct AnswerView: View {
     @ObservedObject var model: PanelModel
+    let maxHeight: () -> CGFloat
     let onHeight: (CGFloat) -> Void
+    @State private var overflows = false
+
+    private var fromTop: Bool { model.finished || model.asking }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -201,11 +206,19 @@ struct AnswerView: View {
                 .id("all")
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     onHeight($0)
-                    proxy.scrollTo("all", anchor: model.finished ? .top : .bottom)  // follow the text while it is written
+                    overflows = $0 > maxHeight()
+                    proxy.scrollTo("all", anchor: fromTop ? .top : .bottom)  // follow the text while it is written
                 }
             }
-            .scrollIndicators(.never)
-            .onChange(of: model.finished) { if model.finished { proxy.scrollTo("all", anchor: .top) } }
+            .scrollIndicators(overflows ? .visible : .never)
+            .onChange(of: fromTop) { if fromTop { proxy.scrollTo("all", anchor: .top) } }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if model.asking && overflows {
+                    Text("질문이 길어. 끝까지 스크롤해서 확인한 뒤 답해줘.").font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                }
+            }
         }
         .modifier(Paper(radius: 12))
     }
