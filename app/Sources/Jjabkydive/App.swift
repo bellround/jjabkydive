@@ -33,9 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var approval: Int? { didSet { view.asking = approval != nil } }  // id of the question waiting for an answer
     private var answering = false  // the box holds Claude's text and it is still growing
 
-    private static let modes = [("once", "작업 시작 때 한 번"), ("risky", "위험한 것만"), ("every", "매번")]
+    private static let modes = [("never", "묻지 않기"), ("once", "위험한 작업만 한 번"), ("risky", "위험한 동작마다"), ("every", "모든 동작마다")]
     private static let models = [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku")]
-    private var mode: String { UserDefaults.standard.string(forKey: "mode") ?? "once" }
+    private var mode: String { UserDefaults.standard.string(forKey: "mode") ?? "never" }
     private var model: String { UserDefaults.standard.string(forKey: "model") ?? "sonnet" }
     private var hotKey: HotKey { HotKey.all.first { $0.name == UserDefaults.standard.string(forKey: "hotkey") } ?? HotKey.all[0] }
     private var view: PanelModel { panels.model }
@@ -236,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel:
             // Event locations count from the top of the main screen, windows from its bottom.
             let top = NSScreen.screens.first?.frame.maxY ?? 0
-            let onChat = panels.contains(CGPoint(x: event.location.x, y: top - event.location.y))
+            let onChat = panels.isDragged || panels.contains(CGPoint(x: event.location.x, y: top - event.location.y))
             onChat ? safety.inputSeen() : safety.intervened()
         default: safety.inputSeen()  // moving the pointer pauses, but does not change the screen
         }
@@ -269,6 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         add("입력창 열기", to: menu, #selector(openBar))
         add("마지막 답변 다시 보기", to: menu, #selector(showAgain))
+        add("위치 처음으로", to: menu, #selector(resetPlace))
         add("새 대화", to: menu, #selector(newChat))
         menu.addItem(.separator())
         let modes = submenu("승인"), models = submenu("모델"), keys = submenu("단축키")
@@ -280,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openBar() { panels.openBar() }
+    @objc private func resetPlace() { panels.resetPlace() }
     @objc private func showAgain() { if !busy, !view.answer.isEmpty { panels.linger() } }
     @objc private func pickMode(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "mode") }
     @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "model") }

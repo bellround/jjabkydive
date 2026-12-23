@@ -11,16 +11,21 @@ final class PanelModel: ObservableObject {
     var onEscape: () -> Void = {}
 }
 
-/// An opaque bubble hanging from the top right that never activates our app, so the user's app stays in front.
+/// An opaque bubble that never activates our app, so the user's app stays in front.
 class SoftPanel: NSPanel {
     static let width: CGFloat = 360
     private let takesKeys: Bool
     private var link: CADisplayLink?
-    private var height: CGFloat = 56, goal: CGFloat = 56, speed: CGFloat = 0
-    /// Where the top right corner sits.
-    var corner = NSPoint.zero { didSet { if corner != oldValue { place() } } }
-    var maxHeight: CGFloat = 480
+    private var height: CGFloat = 56, goal: CGFloat = 56, wanted: CGFloat = 56, speed: CGFloat = 0
+    /// Where the right corner sits: the top one, or the bottom one when `growsUp`.
+    private(set) var corner = NSPoint.zero
+    private var growsUp = false
+    var maxHeight: CGFloat = 480 { didSet { if maxHeight != oldValue { grow(to: wanted) } } }
     var onMove: () -> Void = {}
+    /// Dragging: whether a press here starts one, then the distance from its start, then nil at the end.
+    var canDrag: (NSEvent) -> Bool = { _ in true }
+    var onDrag: (CGSize?) -> Void = { _ in }
+    private var dragStart: NSPoint?
 
     init(takesKeys: Bool) {
         self.takesKeys = takesKeys
@@ -44,7 +49,31 @@ class SoftPanel: NSPanel {
         contentView = host
     }
 
+    func move(to corner: NSPoint, growsUp: Bool = false) {
+        guard corner != self.corner || growsUp != self.growsUp else { return }
+        self.corner = corner
+        self.growsUp = growsUp
+        place()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown where canDrag(event):
+            // Kept from the views, whose own mouse tracking would swallow the drag.
+            dragStart = NSEvent.mouseLocation
+            if takesKeys { makeKey() }
+        case .leftMouseDragged where dragStart != nil:
+            let now = NSEvent.mouseLocation
+            onDrag(CGSize(width: now.x - dragStart!.x, height: now.y - dragStart!.y))
+        case .leftMouseUp where dragStart != nil:
+            dragStart = nil
+            onDrag(nil)
+        default: super.sendEvent(event)
+        }
+    }
+
     func grow(to wanted: CGFloat) {
+        self.wanted = wanted
         goal = min(wanted.rounded(), maxHeight)
         if !isVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             height = goal
@@ -71,33 +100,79 @@ class SoftPanel: NSPanel {
 
     private func place() {
         let h = max(height, 36)
-        setFrame(NSRect(x: corner.x - Self.width, y: corner.y - h, width: Self.width, height: h), display: true)
+        setFrame(NSRect(x: corner.x - Self.width, y: growsUp ? corner.y : corner.y - h, width: Self.width, height: h), display: true)
         invalidateShadow()
         onMove()
     }
 }
 
-/// The command bar, plus the answer box that appears below it for a moment.
+/// The command bar, plus the answer box that appears next to it for a moment. They move together.
 final class Panels {
     let model = PanelModel()
     let bar = SoftPanel(takesKeys: true), box = SoftPanel(takesKeys: false)
     private var hideTimer: Timer?
+    private var dragFrom: NSPoint?
+    var isDragged: Bool { dragFrom != nil }
 
     init() {
         bar.fill(CommandView(model: model) { [bar] in bar.grow(to: $0) })
         box.fill(AnswerView(model: model, maxHeight: { [box] in box.maxHeight }) { [box] in box.grow(to: $0) })
-        bar.onMove = { [weak self] in
-            guard let self else { return }
-            self.box.corner = NSPoint(x: self.bar.corner.x, y: self.bar.frame.minY - 10)
+        bar.onMove = { [weak self] in self?.placeBox() }
+        // With text in the field, a drag on it selects text; its margin still moves the bar.
+        bar.canDrag = { [model, bar] event in
+            model.draft.isEmpty || !(bar.contentView?.hitTest(event.locationInWindow) is NSTextView)
         }
+        for panel in [bar, box] { panel.onDrag = { [weak self] in self?.drag($0) } }
         settle()
     }
 
-    /// Moves to the screen the pointer is on.
+    private func drag(_ distance: CGSize?) {
+        guard let distance else {
+            if dragFrom != nil { UserDefaults.standard.set(NSStringFromPoint(bar.corner), forKey: "corner") }
+            dragFrom = nil
+            return
+        }
+        if dragFrom == nil {
+            guard hypot(distance.width, distance.height) > 3 else { return }  // a click, not a drag
+            dragFrom = bar.corner
+        }
+        let to = NSPoint(x: dragFrom!.x + distance.width, y: dragFrom!.y + distance.height)
+        bar.move(to: Self.keepInside(to, height: bar.frame.height, screen: Self.pointerScreen().visibleFrame))
+    }
+
+    static func keepInside(_ corner: NSPoint, height: CGFloat, screen: NSRect) -> NSPoint {
+        NSPoint(x: min(max(corner.x, screen.minX + SoftPanel.width), screen.maxX),
+                y: min(max(corner.y, screen.minY + height), screen.maxY))
+    }
+
+    private static func pointerScreen() -> NSScreen {
+        NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    /// Where the user left it, or the top right of the screen the pointer is on.
     private func settle() {
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
-        box.maxHeight = screen.visibleFrame.height * 0.5
-        bar.corner = NSPoint(x: screen.visibleFrame.maxX - 14, y: screen.visibleFrame.maxY - 10)
+        if let saved = UserDefaults.standard.string(forKey: "corner").map(NSPointFromString),
+           let screen = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(saved) }) {
+            bar.move(to: Self.keepInside(saved, height: bar.frame.height, screen: screen.visibleFrame))
+        } else {
+            let screen = Self.pointerScreen().visibleFrame
+            bar.move(to: NSPoint(x: screen.maxX - 14, y: screen.maxY - 10))
+        }
+    }
+
+    func resetPlace() {
+        UserDefaults.standard.removeObject(forKey: "corner")
+        openBar()
+    }
+
+    /// Below the bar, or above it when the bar is low on the screen.
+    private func placeBox() {
+        let frame = bar.frame
+        let screen = (NSScreen.screens.first { $0.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) } ?? Self.pointerScreen()).visibleFrame
+        let below = frame.minY - 20 - screen.minY, above = screen.maxY - frame.maxY - 20
+        let up = below < 240 && above > below
+        box.maxHeight = min(screen.height * 0.5, up ? above : below)
+        box.move(to: NSPoint(x: bar.corner.x, y: up ? frame.maxY + 10 : frame.minY - 10), growsUp: up)
     }
 
     func openBar() {
@@ -194,7 +269,7 @@ struct AnswerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if !model.answer.isEmpty {
-                        Text(model.answer).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
+                        Text(model.answer).font(.system(size: 14)).lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if !model.status.isEmpty {
@@ -221,6 +296,12 @@ struct AnswerView: View {
             }
         }
         .modifier(Paper(radius: 12))
+        .contextMenu {
+            Button("복사") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(model.answer, forType: .string)
+            }
+        }
     }
 }
 

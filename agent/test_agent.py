@@ -51,15 +51,24 @@ def plan(apps=("Discord",), risky=(), steps="메모 저장"):
 
 
 async def test_once_mode():
-    s = Swift(replies=[YES])
-    assert "propose_plan" in await refused(s.agent.act("type_text", {"text": "hi"}))
-    await s.agent.propose(plan())
+    s = Swift()
+    # Harmless work in the current app: no plan, no question.
     await s.agent.act("type_text", {"text": "hi"})
-    assert s.ran == ["type_text"] and len(s.questions) == 1
+    assert "propose_plan" in await refused(s.agent.act("press_key", {"key": "enter"}))
+    assert "propose_plan" in await refused(s.agent.act("open_app", {"app": "Notion"}))
+    await s.agent.propose(plan())
+    assert s.ran == ["type_text"] and not s.questions
     # Approved as "save a note": pressing Enter must still be refused.
     assert "enter" in await refused(s.agent.act("press_key", {"key": "cmd+enter"}))
     assert "not in the approved plan" in await refused(s.agent.act("open_app", {"app": "Notion"}))
     assert s.ran == ["type_text"]
+
+
+async def test_rejected_plan_allows_nothing_risky():
+    s = Swift(replies=[NO])
+    await refused(s.agent.propose(plan(risky=[{"app": "Discord", "kind": "enter"}])))
+    await refused(s.agent.act("press_key", {"key": "enter"}))
+    assert s.ran == []
 
 
 async def test_plan_covers_listed_risk():
@@ -101,6 +110,15 @@ async def test_focus_moved_while_asking():
     s.agent.emit = receive
     assert "changed" in await refused(s.agent.act("press_key", {"key": "enter"}))
     assert s.ran == []
+
+
+async def test_never_mode():
+    s = Swift("never")
+    await s.agent.act("press_key", {"key": "enter"})
+    await s.agent.act("open_app", {"app": "Notion"})
+    assert s.ran == ["press_key", "open_app"] and not s.questions
+    await s.agent.halt()
+    await refused(s.agent.act("press_key", {"key": "enter"}))  # stopping still works
 
 
 async def test_every_mode():
