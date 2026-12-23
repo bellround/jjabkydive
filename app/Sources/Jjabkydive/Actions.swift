@@ -420,35 +420,42 @@ final class Actions {
         return false
     }
 
+    /// Shortcuts that do the same whatever has the keyboard focus.
+    private static let focusFree: Set<String> = ["cmd+t", "cmd+n", "cmd+l", "cmd+f"]
+
     private func pressAway(_ combos: [String], _ task: Int) throws {
         for (index, combo) in combos.enumerated() {
             let (code, flags) = try Self.keyCode(combo), harmless = [kVK_Tab, kVK_Return, kVK_Escape].contains(code)
-            do {
-                // A shortcut is pressed as a menu item and types nothing, so it needs no focus of its own.
-                let isShortcut = !flags.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate])
-                if isShortcut, focusNode(try screen.requireTarget()) == nil {
+            func guarded() throws {
+                if Self.focusFree.contains(combo), seenFocus == nil, focusNode(try screen.requireTarget()) == nil {
                     guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
                     guard isAway else { throw Failure("The user came to this app just now. Call look and go on.") }
-                } else if index == 0 { try requireFocus(secureAllowed: harmless, true) } else {
-                    Thread.sleep(forTimeInterval: 0.03)
-                    try requireFocusAway(secureAllowed: harmless)
-                }
-                if !isShortcut {
+                    guard !IsSecureEventInputEnabled() else { throw Failure("A password is being entered. Try again later.") }
+                } else { try index == 0 ? requireFocus(secureAllowed: harmless, true) : requireFocusAway(secureAllowed: harmless) }
+                try check(task)
+            }
+            do {
+                if index > 0 { Thread.sleep(forTimeInterval: 0.03) }
+                try guarded()
+                if flags.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate]) {
                     let letter = combo.split(separator: "+").last.map(String.init) ?? ""
                     let character = letter.count == 1 ? (flags.contains(.maskShift) ? letter.uppercased() : letter) : nil
                     try postAway(code, flags, character, task)
+                    continue
+                }
+                // Keys with cmd only reach the app in front. In a text field some can be done directly, the others from the menu.
+                let target = try screen.requireTarget(), focus = focusNode(target)
+                if let focus, Screen.editable.contains(focus.role), ["cmd+a", "cmd+up", "cmd+down"].contains(combo) {
+                    let length = (focus.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
+                    try select(CFRange(location: combo == "cmd+down" ? length : 0, length: combo == "cmd+a" ? length : 0), in: focus.element)
                 } else {
-                    // Keys with cmd only reach the app in front. In a text field some can be done directly, the others from the menu.
-                    if let field = focusNode(try screen.requireTarget()), Screen.editable.contains(field.role), ["cmd+a", "cmd+up", "cmd+down"].contains(combo) {
-                        let length = (field.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
-                        try select(CFRange(location: combo == "cmd+down" ? length : 0, length: combo == "cmd+a" ? length : 0), in: field.element)
-                    } else {
-                        guard let item = Self.menuItem(combo, in: AXUIElement.app(try screen.requireTarget().processIdentifier)) else { throw Self.needsFront }
-                        if [kVK_ANSI_V, kVK_ANSI_C, kVK_ANSI_X].contains(code) { returnClipboard() }
-                        try check(task)
-                        let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
-                        guard result == .success || result == .cannotComplete else { throw Self.needsFront }
-                    }
+                    // The slow part first, so that nothing can change between the last check and the press.
+                    if [kVK_ANSI_V, kVK_ANSI_C, kVK_ANSI_X].contains(code) { returnClipboard() }
+                    guard let item = Self.menuItem(combo, in: AXUIElement.app(target.processIdentifier)) else { throw Self.needsFront }
+                    guard focusNode(target)?.element == focus?.element else { throw Failure("The keyboard focus moved just now. Call look and try again.") }
+                    try guarded()
+                    let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                    guard result == .success || result == .cannotComplete else { throw Self.needsFront }
                 }
             } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
         }

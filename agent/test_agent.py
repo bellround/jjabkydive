@@ -288,6 +288,20 @@ async def test_steps():
     await s.agent.steps({"steps": [{"keys": ["tab"]}, {"text": "a"}]})  # no click, nothing to compare with
 
 
+async def test_search_follows_the_approval_mode():
+    allowed = lambda r: r.behavior == "allow"
+    s = Swift("never")
+    assert allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None)) and not s.questions
+    assert not allowed(await s.agent.permit("WebSearch", {"query": "a" * 201}, None))
+    assert not allowed(await s.agent.permit("Bash", {"command": "ls"}, None))
+    for mode in ("once", "risky", "every"):
+        s = Swift(mode, [YES, {"rejected": True}])
+        assert allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None)) and "부산 날씨" in s.questions[0]
+        assert not allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None))
+    s.agent.stopped = True
+    assert not allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None))
+
+
 async def test_record():
     with tempfile.TemporaryDirectory() as folder:
         s = Swift("risky", [{"rejected": True}], element={"role": "AXTextArea", "label": "메모"})
