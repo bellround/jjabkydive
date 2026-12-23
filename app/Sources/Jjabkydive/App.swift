@@ -25,20 +25,20 @@ struct HotKey {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let panel = ChatPanel(), bridge = Bridge(), actions = Actions()
+    private let panels = Panels(), bridge = Bridge(), actions = Actions()
     private var item: NSStatusItem!
     private var tap: CFMachPort?
     private var hotKeyRef: EventHotKeyRef?
     private var task = 0, busy = false
     private var approval: Int?  // id of the question waiting for an answer
-    private var answering = false  // the last line is Claude's and still growing
+    private var answering = false  // the box holds Claude's text and it is still growing
 
     private static let modes = [("once", "작업 시작 때 한 번"), ("risky", "위험한 것만"), ("every", "매번")]
     private static let models = [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku")]
     private var mode: String { UserDefaults.standard.string(forKey: "mode") ?? "once" }
     private var model: String { UserDefaults.standard.string(forKey: "model") ?? "sonnet" }
     private var hotKey: HotKey { HotKey.all.first { $0.name == UserDefaults.standard.string(forKey: "hotkey") } ?? HotKey.all[0] }
-    private var chat: ChatModel { panel.model }
+    private var view: PanelModel { panels.model }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -46,18 +46,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = NSMenu()
         item.menu?.delegate = self
 
-        chat.onSend = { [weak self] in self?.send($0) }
-        chat.onEscape = { [weak self] in self?.escape() }
+        view.onSend = { [weak self] in self?.send($0) }
+        view.onEscape = { [weak self] in self?.escape() }
         bridge.onMessage = { [weak self] in self?.receive($0) }
         bridge.onExit = { [weak self] in
             guard let self, self.busy else { return }
             self.finish()
-            self.add(.notice, "Claude 연결이 끊겼어. 다시 말하면 새로 연결할게.")
+            self.show("Claude 연결이 끊겼어. 다시 말하면 새로 연결할게.")
         }
-        actions.releaseFocus = { [panel] in panel.releaseKey() }
-        actions.passThrough = { [panel] in panel.ignoresMouseEvents = $0 }
-        actions.chatIsKey = { [panel] in panel.isKeyWindow }
-        actions.chatHasDraft = { [panel] in panel.isKeyWindow && !panel.model.draft.isEmpty }
+        actions.releaseFocus = { [panels] in panels.releaseKey() }
+        actions.passThrough = { [panels] in panels.passThrough = $0 }
+        actions.chatIsKey = { [panels] in panels.bar.isKeyWindow }
+        actions.chatHasDraft = { [panels] in panels.bar.isKeyWindow && !panels.model.draft.isEmpty }
         actions.tapWorks = { [weak self] in self?.startTap() ?? false }
 
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -66,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return noErr
         }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil)
         registerHotKey()
-        panel.open()
+        panels.openBar()
         askPermissions()
         _ = startTap()
     }
@@ -80,21 +80,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         let capture = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
         if !trusted || !capture {
-            add(.notice, "화면을 보고 조작하려면 시스템 설정 > 개인정보 보호 및 보안에서 '손쉬운 사용'과 '화면 및 시스템 오디오 녹음'에 Jjabkydive를 켜줘. 켠 다음 앱을 다시 실행해줘.")
+            show("화면을 보고 조작하려면 시스템 설정 > 개인정보 보호 및 보안에서 '손쉬운 사용'과 '화면 및 시스템 오디오 녹음'에 Jjabkydive를 켜줘. 켠 다음 앱을 다시 실행해줘.")
         }
     }
 
     // MARK: Chat
 
-    private func add(_ kind: Line.Kind, _ text: String) {
+    /// The box only ever holds the latest text. It stays while Claude works or waits for an answer.
+    private func show(_ text: String) {
         answering = false
-        chat.lines.append(Line(kind: kind, text: text))
+        view.answer = text
+        busy ? panels.showBox() : panels.linger()
+    }
+
+    private func work(_ status: String) {
+        answering = false
+        view.status = status
+        panels.showBox()
     }
 
     private func send(_ text: String) {
-        add(.user, text)
+        view.answer = ""
+        view.finished = false
         if let id = approval {
             approval = nil
+            work("확인했어")
             post(["type": "reply", "id": id, "task": task, "text": text])
             return
         }
@@ -102,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         task += 1
         let target = NSWorkspace.shared.frontmostApplication
         busy = true
-        chat.status = "생각 중"
+        work("생각 중")
         let current = task, mode = mode, model = model
         Actions.queue.async { [self] in
             actions.screen.target = target
@@ -120,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func post(_ message: [String: Any]) {
         do { try bridge.send(message) } catch {
             finish()
-            add(.notice, "Claude 쪽을 실행하지 못했어. build.sh를 다시 실행해줘. (\(error.localizedDescription))")
+            show("Claude 쪽을 실행하지 못했어. build.sh를 다시 실행해줘. (\(error.localizedDescription))")
         }
     }
 
@@ -129,27 +139,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         busy = false
         approval = nil
         answering = false
-        chat.status = ""
+        view.status = ""
     }
 
     private func escape() {
         if let id = approval {
             approval = nil
-            add(.notice, "거절했어.")
+            show("거절했어.")
             post(["type": "reply", "id": id, "task": task, "rejected": true])
         } else if busy {
             finish()
-            add(.notice, "멈췄어.")
+            show("멈췄어.")
             post(["type": "stop", "task": task])
             task += 1  // whatever still arrives belongs to the past
+        } else if panels.box.isVisible {
+            panels.hideBox()
         } else {
-            panel.orderOut(nil)
+            panels.bar.orderOut(nil)
         }
     }
 
     private func toggle() {
         actions.safety.inputSeen()
-        panel.isVisible && panel.isKeyWindow ? panel.orderOut(nil) : panel.open()
+        panels.bar.isVisible && panels.bar.isKeyWindow ? panels.bar.orderOut(nil) : panels.openBar()
     }
 
     private func receive(_ message: [String: Any]) {
@@ -157,20 +169,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let text = message["text"] as? String ?? ""
         switch type {
         case "delta":
-            chat.status = ""
-            if answering, !chat.lines.isEmpty { chat.lines[chat.lines.count - 1].text += text } else if !text.allSatisfy(\.isNewline) {
-                add(.claude, text)
+            view.status = ""
+            if answering { view.answer += text } else if !text.allSatisfy(\.isNewline) {
+                show(text)
                 answering = true
             }
-        case "status":
-            answering = false
-            chat.status = text
+        case "status": work(text)
         case "approve":
             guard let id = message["id"] as? Int else { return }
             approval = id
-            chat.status = ""
-            add(.claude, text)
-            if !panel.isVisible { panel.orderFrontRegardless() }
+            view.status = ""
+            show(text)
+            if !panels.bar.isVisible { panels.bar.orderFrontRegardless() }
         case "call":
             guard let id = message["id"] as? Int, let tool = message["tool"] as? String else { return }
             let args = message["args"] as? [String: Any] ?? [:], current = task
@@ -181,8 +191,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case "error":
             finish()
-            add(.notice, message["message"] as? String ?? "알 수 없는 오류")
-        case "done": finish()
+            show(message["message"] as? String ?? "알 수 없는 오류")
+        case "done":
+            finish()
+            view.finished = true
+            show(view.answer.isEmpty ? "끝났어." : view.answer)
+            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                                 userInfo: [.announcement: view.answer, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         default: break
         }
     }
@@ -215,11 +230,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
             if code == kVK_Escape { escape(); return false }
             let pressed = event.flags.intersection([.maskControl, .maskShift, .maskAlternate, .maskCommand])
-            if panel.isKeyWindow || (code == hotKey.code && pressed == hotKey.flags) { safety.inputSeen() } else { safety.intervened() }
+            if panels.bar.isKeyWindow || (code == hotKey.code && pressed == hotKey.flags) { safety.inputSeen() } else { safety.intervened() }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel:
             // Event locations count from the top of the main screen, windows from its bottom.
             let top = NSScreen.screens.first?.frame.maxY ?? 0
-            let onChat = panel.isVisible && panel.frame.contains(CGPoint(x: event.location.x, y: top - event.location.y))
+            let onChat = panels.contains(CGPoint(x: event.location.x, y: top - event.location.y))
             onChat ? safety.inputSeen() : safety.intervened()
         default: safety.inputSeen()  // moving the pointer pauses, but does not change the screen
         }
@@ -233,7 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKeyRef = nil
         let id = EventHotKeyID(signature: 0x6A6A6162, id: 1)
         if RegisterEventHotKey(UInt32(hotKey.code), UInt32(hotKey.carbon), id, GetApplicationEventTarget(), 0, &hotKeyRef) != noErr {
-            add(.notice, "단축키 \(hotKey.name)를 쓸 수 없어. 메뉴바에서 다른 걸 골라줘.")
+            show("단축키 \(hotKey.name)를 쓸 수 없어. 메뉴바에서 다른 걸 골라줘.")
         }
     }
 
@@ -250,7 +265,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
             return sub
         }
-        add("채팅창 열기", to: menu, #selector(openChat))
+        add("입력창 열기", to: menu, #selector(openBar))
+        add("마지막 답변 다시 보기", to: menu, #selector(showAgain))
         add("새 대화", to: menu, #selector(newChat))
         menu.addItem(.separator())
         let modes = submenu("승인"), models = submenu("모델"), keys = submenu("단축키")
@@ -261,7 +277,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("종료", to: menu, #selector(quit))
     }
 
-    @objc private func openChat() { panel.open() }
+    @objc private func openBar() { panels.openBar() }
+    @objc private func showAgain() { if !busy, !view.answer.isEmpty { panels.linger() } }
     @objc private func pickMode(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "mode") }
     @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "model") }
     @objc private func pickHotKey(_ item: NSMenuItem) {
@@ -272,9 +289,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func newChat() {
         finish()
         task += 1
-        chat.lines = []
+        view.answer = ""
+        panels.hideBox()
         post(["type": "new_chat", "task": task])
-        panel.open()
+        panels.openBar()
     }
 }
 

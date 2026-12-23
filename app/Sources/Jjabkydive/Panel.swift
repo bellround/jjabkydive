@@ -1,31 +1,28 @@
 import AppKit
 import SwiftUI
 
-struct Line: Identifiable {
-    enum Kind { case user, claude, notice }
-    let id = UUID()
-    let kind: Kind
-    var text: String
-}
-
-final class ChatModel: ObservableObject {
-    @Published var lines: [Line] = []
-    @Published var status = ""
+final class PanelModel: ObservableObject {
     @Published var draft = ""
+    @Published var answer = ""
+    @Published var status = ""
+    @Published var finished = false  // a finished answer is read from the top
     var onSend: (String) -> Void = { _ in }
     var onEscape: () -> Void = {}
-    var onHeight: (CGFloat) -> Void = { _ in }
 }
 
-/// Floats at the top right without ever activating our app, so the user's app stays in front.
-final class ChatPanel: NSPanel {
+/// An opaque bubble hanging from the top right that never activates our app, so the user's app stays in front.
+class SoftPanel: NSPanel {
     static let width: CGFloat = 360
-    let model = ChatModel()
+    private let takesKeys: Bool
     private var link: CADisplayLink?
     private var height: CGFloat = 56, goal: CGFloat = 56, speed: CGFloat = 0
-    private var area = NSRect.zero
+    /// Where the top right corner sits.
+    var corner = NSPoint.zero { didSet { if corner != oldValue { place() } } }
+    var maxHeight: CGFloat = 480
+    var onMove: () -> Void = {}
 
-    init() {
+    init(takesKeys: Bool) {
+        self.takesKeys = takesKeys
         super.init(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 56),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating
@@ -35,41 +32,20 @@ final class ChatPanel: NSPanel {
         hasShadow = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        contentView = NSHostingView(rootView: ChatView(model: model))
-        (contentView as? NSHostingView<ChatView>)?.sizingOptions = []
-        model.onHeight = { [weak self] in self?.grow(to: $0) }
     }
 
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { takesKeys }
     override var canBecomeMain: Bool { false }
 
-    func open() {
-        area = (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
-        place()
-        makeKeyAndOrderFront(nil)
-        focusInput()
+    func fill<Content: View>(_ view: Content) {
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        contentView = host
     }
 
-    func focusInput() {
-        func find(_ view: NSView?) -> NSTextView? {
-            guard let view else { return nil }
-            return view as? InputView ?? view.subviews.lazy.compactMap(find).first
-        }
-        makeFirstResponder(find(contentView))
-    }
-
-    /// Hands the keyboard back to the app in front. A window only gives up key status when it leaves the screen.
-    func releaseKey() {
-        guard isKeyWindow else { return }
-        orderOut(nil)
-        orderFrontRegardless()
-    }
-
-    var maxHeight: CGFloat { (area.height > 0 ? area.height : 800) * 0.6 }
-
-    private func grow(to wanted: CGFloat) {
+    func grow(to wanted: CGFloat) {
         goal = min(wanted.rounded(), maxHeight)
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if !isVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             height = goal
             place()
         } else if link == nil {
@@ -93,87 +69,151 @@ final class ChatPanel: NSPanel {
     }
 
     private func place() {
-        let h = max(height, 40)
-        setFrame(NSRect(x: area.maxX - Self.width - 14, y: area.maxY - h - 10, width: Self.width, height: h), display: true)
+        let h = max(height, 36)
+        setFrame(NSRect(x: corner.x - Self.width, y: corner.y - h, width: Self.width, height: h), display: true)
         invalidateShadow()
+        onMove()
     }
 }
 
-struct ChatView: View {
-    @ObservedObject var model: ChatModel
-    @State private var linesHeight: CGFloat = 0
-    @State private var inputHeight: CGFloat = 20
-    @Environment(\.colorScheme) private var scheme
+/// The command bar, plus the answer box that appears below it for a moment.
+final class Panels {
+    let model = PanelModel()
+    let bar = SoftPanel(takesKeys: true), box = SoftPanel(takesKeys: false)
+    private var hideTimer: Timer?
 
-    private var paper: Color { scheme == .dark ? Color(red: 0.16, green: 0.15, blue: 0.15) : Color(red: 1, green: 0.98, blue: 0.96) }
-    private var mine: Color { scheme == .dark ? Color(red: 0.42, green: 0.27, blue: 0.21) : Color(red: 1, green: 0.86, blue: 0.78) }
-    private var hasTalk: Bool { !model.lines.isEmpty || !model.status.isEmpty }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            input
-            if hasTalk { talk }
-            Spacer(minLength: 0)
+    init() {
+        bar.fill(CommandView(model: model) { [bar] in bar.grow(to: $0) })
+        box.fill(AnswerView(model: model) { [box] in box.grow(to: $0) })
+        bar.onMove = { [weak self] in
+            guard let self else { return }
+            self.box.corner = NSPoint(x: self.bar.corner.x, y: self.bar.frame.minY - 10)
         }
-        .frame(width: ChatPanel.width)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .background(paper)
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .ignoresSafeArea()
-        .onChange(of: [linesHeight, inputHeight, hasTalk ? 1 : 0], initial: true) {
-            model.onHeight(inputHeight + 36 + (hasTalk ? linesHeight + 14 : 0))
+        settle()
+    }
+
+    /// Moves to the screen the pointer is on.
+    private func settle() {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens[0]
+        box.maxHeight = screen.visibleFrame.height * 0.5
+        bar.corner = NSPoint(x: screen.visibleFrame.maxX - 14, y: screen.visibleFrame.maxY - 10)
+    }
+
+    func openBar() {
+        settle()
+        bar.makeKeyAndOrderFront(nil)
+    }
+
+    /// Hands the keyboard back to the app in front. A window only gives up key status when it leaves the screen.
+    func releaseKey() {
+        guard bar.isKeyWindow else { return }
+        bar.orderOut(nil)
+        bar.orderFrontRegardless()
+    }
+
+    func contains(_ point: NSPoint) -> Bool {
+        [bar, box].contains { $0.isVisible && $0.frame.contains(point) }
+    }
+
+    var passThrough = false {
+        didSet { [bar, box].forEach { $0.ignoresMouseEvents = passThrough } }
+    }
+
+    /// Stays until `linger` or `hideBox`.
+    func showBox() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        box.alphaValue = 1
+        if !box.isVisible { box.orderFrontRegardless() }
+    }
+
+    static func readingTime(_ text: String) -> TimeInterval { min(max(5, 3 + Double(text.count) / 9), 40) }
+
+    /// Shows the box long enough to read, then lets it fade. Waits while the pointer rests on it.
+    func linger(_ seconds: TimeInterval? = nil) {
+        showBox()
+        hideTimer = .scheduledTimer(withTimeInterval: seconds ?? Self.readingTime(model.answer), repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.box.frame.contains(NSEvent.mouseLocation) ? self.linger(2) : self.hideBox()
         }
     }
 
-    private var input: some View {
+    func hideBox() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.25; box.animator().alphaValue = 0 }, completionHandler: { [box] in
+            if box.alphaValue == 0 { box.orderOut(nil) }  // not when it was shown again meanwhile
+        })
+    }
+}
+
+private struct Paper: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: SoftPanel.width)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background(scheme == .dark ? Color(red: 0.16, green: 0.15, blue: 0.15) : Color(red: 1, green: 0.98, blue: 0.96))
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .ignoresSafeArea()
+    }
+}
+
+struct CommandView: View {
+    @ObservedObject var model: PanelModel
+    let onHeight: (CGFloat) -> Void
+    @State private var inputHeight: CGFloat = 20
+
+    var body: some View {
         ZStack(alignment: .topLeading) {
             if model.draft.isEmpty {
                 Text("무엇을 도와줄까?").foregroundStyle(.secondary).font(.system(size: 15)).allowsHitTesting(false)
             }
-            ChatInput(model: model, height: $inputHeight).frame(height: inputHeight)
+            CommandInput(model: model, height: $inputHeight).frame(height: inputHeight)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 18)
+        .modifier(Paper(radius: 26))
+        .onChange(of: inputHeight, initial: true) { onHeight(inputHeight + 36) }
     }
+}
 
-    private var talk: some View {
+struct AnswerView: View {
+    @ObservedObject var model: PanelModel
+    let onHeight: (CGFloat) -> Void
+
+    var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(model.lines) { line in row(line) }
+                VStack(alignment: .leading, spacing: 8) {
+                    if !model.answer.isEmpty {
+                        Text(model.answer).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if !model.status.isEmpty {
                         Text(model.status + "…").font(.system(size: 13)).foregroundStyle(.secondary)
                     }
-                    Color.clear.frame(height: 1).id("end")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { linesHeight = $0 }
+                .padding(16)
+                .id("all")
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                    onHeight($0)
+                    proxy.scrollTo("all", anchor: model.finished ? .top : .bottom)  // follow the text while it is written
+                }
             }
             .scrollIndicators(.never)
-            .padding(.bottom, 14)
-            .onChange(of: linesHeight) { proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.finished) { if model.finished { proxy.scrollTo("all", anchor: .top) } }
         }
-    }
-
-    @ViewBuilder private func row(_ line: Line) -> some View {
-        let text = Text(line.text).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-        switch line.kind {
-        case .user:
-            text.padding(.horizontal, 13).padding(.vertical, 8)
-                .background(mine, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.leading, 40)
-        case .claude: text.padding(.horizontal, 4)
-        case .notice: text.foregroundStyle(.secondary).padding(.horizontal, 4)
-        }
+        .modifier(Paper(radius: 12))
     }
 }
 
 /// Enter sends, Shift-Enter breaks the line, and Enter during Korean composition only finishes the syllable.
-struct ChatInput: NSViewRepresentable {
-    @ObservedObject var model: ChatModel
+struct CommandInput: NSViewRepresentable {
+    @ObservedObject var model: PanelModel
     @Binding var height: CGFloat
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -204,8 +244,8 @@ struct ChatInput: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
-        let parent: ChatInput
-        init(_ parent: ChatInput) { self.parent = parent }
+        let parent: CommandInput
+        init(_ parent: CommandInput) { self.parent = parent }
 
         func textDidChange(_ note: Notification) {
             guard let view = note.object as? InputView else { return }
@@ -223,7 +263,7 @@ struct ChatInput: NSViewRepresentable {
 }
 
 final class InputView: NSTextView {
-    weak var model: ChatModel?
+    weak var model: PanelModel?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
