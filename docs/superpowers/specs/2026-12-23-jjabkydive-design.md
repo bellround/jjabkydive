@@ -64,7 +64,7 @@ Xcode 없이 Command Line Tools만 있어서 SwiftPM + 스크립트로 `.app`을
 **Claude 연결 (`agent.py`)**
 - `ClaudeSDKClient`로 세션을 유지해 후속 질문을 이어간다. 중지는 `interrupt()`.
 - `cli_path`는 `~/.local/bin/claude` 절대 경로(Finder로 켜면 PATH가 비어 있음).
-- `tools=["WebSearch"]`로 Bash·파일 도구를 모두 제거한다. 웹 검색만 남긴다. 주소를 직접 여는 도구는 화면 내용이 새어 나갈 수 있어 넣지 않는다. `setting_sources=[]`, `strict_mcp_config=True`로 개인 플러그인·훅·MCP도 뺀다. 화면 도구와 웹 검색만 남는다.
+- `tools=["WebSearch"]`로 Bash·파일 도구를 모두 제거한다. 웹 검색만 남긴다. 주소를 직접 여는 도구는 화면 내용이 새어 나갈 수 있어 넣지 않는다. `setting_sources=[]`, `strict_mcp_config=True`로 개인 플러그인·훅·MCP도 뺀다. 화면 도구와 웹 검색만 남는다. 검색 결과에 답이 없으면 브라우저의 새 탭에서 사이트를 직접 열어 찾고, 출처 목록 대신 찾은 답을 말한다.
 - 자식 프로세스 환경에서 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` 등 다른 인증 변수를 제거한다. 시작할 때 `claude auth status`가 `claude.ai`가 아니면 실행을 막는다.
 - 모델 기본값 `sonnet`, effort `low`. 모델은 설정에서 변경 가능. `max_turns`로 무한 반복을 막는다.
 
