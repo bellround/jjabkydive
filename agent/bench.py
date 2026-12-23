@@ -193,6 +193,29 @@ class Compose(Window):
         return self.sent and self.values.get("text", "").count("⏎") >= 3
 
 
+class Replies(Window):
+    """The same thing again and again, on a box that only opens after a click."""
+    ask = "이 메일에 서로 다른 짧은 답장 5개 각각 보내줘"
+
+    def setup(self):
+        self.open, self.sent = False, []
+
+    def body(self):
+        rows = [("h", "heading", "주말에 뭐 해? - 한지우"), *((f"s{i}", "text", f"나: {t}") for i, t in enumerate(self.sent))]
+        n = len(self.sent)
+        return rows + ([(f"text{n}", "textarea", "메일 본문"), (f"send{n}", "button", "보내기 (⌘Enter)")] if self.open else [(f"reply{n}", "button", "답장")])
+
+    def pressed(self, key):
+        if key.startswith("reply"):
+            self.open = True
+        elif key.startswith("send"):
+            self.sent.append(self.values.get(f"text{len(self.sent)}", ""))
+            self.open = False
+
+    def done(self):
+        return len(set(self.sent)) == 5 and all(self.sent)
+
+
 class Question(Window):
     ask = "지금 온라인인 사람 누구야?"
 
@@ -256,7 +279,8 @@ async def once(A, kind, verbose) -> dict:
     try:
         await agent.connect("sonnet")
         began = time.time()
-        await agent.handle({"type": "ask", "task": 1, "text": kind.ask, "app": "Works", "window": window.title, "approval": "never", "model": "sonnet"})
+        await agent.handle({"type": "ask", "task": 1, "text": kind.ask, "app": "Works", "window": window.title, "approval": "never", "model": "sonnet",
+                            **({"screen": window.look()} if hasattr(A, "find_named") else {})})
         await asyncio.wait_for(agent.running, 240)
         took = time.time() - began
     finally:
@@ -273,7 +297,7 @@ async def main():
     times, paths = int(sys.argv[1]), sys.argv[2:]
     modules = [load(os.path.abspath(p)) for p in paths]
     modules[0].drop_other_credentials(os.environ)
-    kinds = [k for k in (Form, Mail, Doc, Compose, Question) if k.__name__ in os.environ.get("ONLY", "Form,Mail,Doc,Compose,Question")]
+    kinds = [k for k in (Form, Mail, Doc, Compose, Replies, Question) if k.__name__ in os.environ.get("ONLY", "Form,Mail,Doc,Compose,Replies,Question")]
     for kind in kinds:
         rows = {p: [] for p in paths}
         for _ in range(times):

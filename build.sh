@@ -26,12 +26,13 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSCalendarsWriteOnlyAccessUsageDescription</key><string>말한 일정을 캘린더에 넣을 때 써. 있는 일정은 읽지 않아.</string>
 </dict></plist>
 PLIST
 
 # A real certificate keeps the macOS permissions across rebuilds; an ad-hoc signature (-) loses them.
 identity=$(security find-identity -v -p codesigning | awk 'NR==1 && $2 ~ /^[0-9A-F]{40}$/ {print $2}')
-codesign --force --options runtime --sign "${identity:--}" "$app"
+codesign --force --options runtime --entitlements app/Jjabkydive.entitlements --sign "${identity:--}" "$app"
 
 "$app/Contents/MacOS/Jjabkydive" --self-check
 echo "built $app"

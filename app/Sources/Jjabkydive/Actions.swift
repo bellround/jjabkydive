@@ -66,6 +66,8 @@ final class Actions {
             guard safety.allows(task) else { throw Failure("The user stopped this task.") }
             switch tool {
             case "look":
+                // In the middle of several steps: a user who stepped in must not go unnoticed.
+                if args["keep"] as? Bool == true, safety.needsLook { throw Failure("The user stepped in. Call look first.") }
                 forgetAfterIntervention()
                 return ["ok": true, "screen": try screen.look()]
             case "screenshot":

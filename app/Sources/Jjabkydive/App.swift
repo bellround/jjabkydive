@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import EventKit
 import ServiceManagement
 
 @main
@@ -84,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if drawFailed { show("그리기 단축키 ⌥⇧D를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
         askPermissions()
         _ = startTap()
+        try? bridge.send(["type": "warm", "model": model])  // connecting takes seconds; the first question need not wait for it
         // On by default, but only once: turning it off, here or in System Settings, has to stick.
         if !UserDefaults.standard.bool(forKey: "loginAsked") { setLogin(true) }
     }
@@ -160,12 +162,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             actions.screen.forget()
             let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
             let circled = strokes.isEmpty ? nil : circled(strokes, on: drawnOn)
+            let seen = circled == nil && AXIsProcessTrusted() ? try? actions.screen.look() : nil  // saves Claude from asking for it
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
                 actions.safety.begin(current)
                 var ask: [String: Any] = ["type": "ask", "task": current, "text": text, "app": target?.localizedName ?? "", "window": title,
                                           "approval": mode, "model": model]
                 ask["circled"] = circled
+                ask["screen"] = seen
                 post(ask)
             }
         }
@@ -297,6 +301,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 post(own(args["do"] as? String ?? "", confirmed: args["confirmed"] as? Bool ?? false).merging(["type": "result", "id": id, "task": current]) { $1 })
                 return
             }
+            if tool == "events" {
+                addEvents(args["events"] as? [[String: Any]] ?? []) { [self] ok, text in
+                    if current == task { post(["type": "result", "id": id, "task": current, "ok": ok, "text": text]) }
+                }
+                return
+            }
             Actions.queue.async { [self] in
                 var result = actions.run(tool, args, task: current)
                 result.merge(["type": "result", "id": id, "task": current]) { $1 }
@@ -344,6 +354,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let now = "Now: model \(model), approval \(mode), shortcut \(hotKey.name), open at login \(opensAtLogin ? "on" : "off")."
         return ["ok": ok, "text": (ok ? "Done. " : "That did not work. ") + now]
+    }
+
+    private static let clock: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        return format
+    }()
+
+    /// Straight into the calendar, all or nothing. Needs only the permission to add, so existing events cannot be read.
+    private func addEvents(_ list: [[String: Any]], _ done: @escaping (Bool, String) -> Void) {
+        let store = EKEventStore(), current = task
+        store.requestWriteOnlyAccessToEvents { granted, _ in
+            DispatchQueue.main.async { [self] in
+                guard current == task, busy else { return }
+                guard granted, let calendar = store.defaultCalendarForNewEvents else {
+                    return done(false, "No permission for the calendar. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 캘린더에서 Jjabkydive를 켜줘.")
+                }
+                do {
+                    for item in list {
+                        guard let start = Self.clock.date(from: item["start"] as? String ?? ""),
+                              let end = Self.clock.date(from: item["end"] as? String ?? "") else { return done(false, "A time could not be read. Nothing was added.") }
+                        let event = EKEvent(eventStore: store)
+                        event.title = item["title"] as? String
+                        event.location = item["location"] as? String
+                        (event.startDate, event.endDate, event.isAllDay, event.calendar) = (start, end, item["all_day"] as? Bool ?? false, calendar)
+                        try store.save(event, span: .thisEvent, commit: false)
+                    }
+                    try store.commit()
+                    done(true, "Added \(list.count) events to the calendar \"\(calendar.title)\". No need to check.")
+                } catch { done(false, "The calendar refused: \(error.localizedDescription) Nothing was added.") }
+            }
+        }
     }
 
     @objc private func openMenu() { if !busy { item.button?.performClick(nil) } }

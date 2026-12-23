@@ -288,6 +288,47 @@ async def test_steps():
     await s.agent.steps({"steps": [{"keys": ["tab"]}, {"text": "a"}]})  # no click, nothing to compare with
 
 
+def test_named():
+    screen = 'app: Mail\nwindow: 1 button "답장"\n3 text "답장"\n4 button "보내기 \u202a(⌘Enter)\u202c"\n5 button "삭제"\n6 button "삭제"\n7 textarea "본문" value="8 button \'답장\'"'
+    assert A.find_named(screen, "보내기") == "4" and A.find_named(screen, "답장") is None and A.find_named(screen, "본문") == "7"
+    assert A.find_named(screen, "삭제", "last") == "6"
+    try:
+        A.find_named(screen, "삭제")
+    except A.Refused as e:
+        assert "5, 6" in str(e)
+    else:
+        raise AssertionError("must not guess")
+
+
+async def test_steps_by_name():
+    s = Swift("never", element={"role": "AXButton", "label": "답장"})
+    real, looks = s.receive, []
+
+    def receive(m):  # the button shows up at the second look
+        if m["type"] == "call" and m["tool"] == "look":
+            looks.append(m["args"])
+            s.later({"type": "result", "id": m["id"], "task": m["task"], "ok": True, "screen": "app: Mail" + ('\n9 button "답장"' if len(looks) > 1 else "")})
+        else:
+            if m["type"] == "call" and m["tool"] == "click":
+                assert m["args"]["element"] == "9" and "name" not in m["args"]
+            real(m)
+    s.agent.emit = receive
+    await s.agent.steps({"steps": [{"name": "답장", "text": "a"}]})
+    assert s.ran == ["click", "type_text"] and looks == [{"keep": True}] * 2
+
+
+async def test_events():
+    event = {"title": "체육", "start": "2026-12-28T08:40", "end": "2026-12-28T09:30"}
+    s = Swift("never")
+    await s.agent.add_events({"events": [event]})
+    assert s.ran == ["events"] and not s.questions
+    for bad in ({**event, "end": "2026-12-28T08:00"}, {**event, "start": "tomorrow"}, {**event, "title": " "}):
+        await refused(s.agent.add_events({"events": [bad]}))
+    s = Swift("once", [NO])
+    await refused(s.agent.add_events({"events": [event]}))
+    assert not s.ran and "체육" in s.questions[0]
+
+
 async def test_search_follows_the_approval_mode():
     allowed = lambda r: r.behavior == "allow"
     s = Swift("never")
