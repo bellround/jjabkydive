@@ -58,7 +58,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.passThrough = { [panels] in panels.passThrough = $0 }
         actions.chatIsKey = { [panels] in panels.bar.isKeyWindow }
         actions.chatHasDraft = { [panels] in panels.bar.isKeyWindow && !panels.model.draft.isEmpty }
-        actions.mark = { [marks] in marks.add($0, label: $1) }
+        actions.mark = { [weak self] in
+            guard let self, self.approval == nil else { return }
+            self.marks.add($0, label: $1)
+        }
         actions.tapWorks = { [weak self] in self?.startTap() ?? false }
 
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -184,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "approve":
             guard let id = message["id"] as? Int else { return }
             approval = id
+            marks.clear()  // Claude's labels must not cover or decorate the question
             view.status = ""
             show(text)
             if !panels.bar.isVisible { panels.bar.orderFrontRegardless() }

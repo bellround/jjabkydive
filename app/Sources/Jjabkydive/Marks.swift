@@ -10,7 +10,7 @@ final class Marks {
 
     /// `frame` counts from the top left of the main screen, like accessibility and screenshots do.
     func add(_ frame: CGRect, label: String) {
-        guard let main = NSScreen.screens.first else { return }
+        guard windows.count < 4, let main = NSScreen.screens.first else { return }
         let area = NSRect(x: frame.minX, y: main.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
         let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: area.midX, y: area.midY)) } ?? main
         let window = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
