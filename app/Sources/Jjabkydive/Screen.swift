@@ -39,13 +39,14 @@ struct ShotMap: Equatable {
 struct Versions<Element: Hashable> {
     private var elements: [Int: Element] = [:], shots: [Int: ShotMap] = [:]
     private var known: [(id: Int, element: Element)] = []  // the last whole reading, in order
+    private var ambiguous: Set<Int> = []  // ids whose name was not the only one of its kind in some reading
     private var lastElement = 0, lastShot = 0
     static var stale: Failure { Failure("That is out of date. Call look again and use the new ids.") }
 
-    /// Returns one id per element. `whole` is false for a reading of only a part of the window.
+    /// Returns one id per element. `whole` is false for a part of the window; its elements keep the ids of the whole reading before it.
     /// `name` is what Claude tells elements apart by.
     mutating func add(_ now: [Element], whole: Bool = true, name: (Element) -> String) -> [Int] {
-        let places = whole ? Dictionary(known.enumerated().map { ($1.element, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
+        let places = Dictionary(known.enumerated().map { ($1.element, $0) }, uniquingKeysWith: { first, _ in first })
         // A reused list row can keep its button while the text next to it becomes another item, so the surroundings must match too:
         // 3 lines each way, and for a name that repeats ("Delete" in every row) everything up to the same name in the rows around it.
         // ponytail: rows that differ only in the values of their fields look the same; add values to Node if that ever matters
@@ -61,23 +62,25 @@ struct Versions<Element: Hashable> {
             }
         }
         let ids = now.indices.map { i -> Int in
-            if let place = places[now[i]], unchanged(i, place) { return known[place].id }
+            if let place = places[now[i]], !whole || unchanged(i, place) { return known[place].id }
             lastElement += 1
             return lastElement
         }
         for (id, element) in zip(ids, now) { elements[id] = element }
-        if whole { known = zip(ids, now).map { ($0, $1) } }
+        if whole {
+            known = zip(ids, now).map { ($0, $1) }
+            for (i, id) in ids.enumerated() where before[i] != nil || after[i] != nil { ambiguous.insert(id) }
+        }
         return ids
     }
 
     /// Whether the last whole reading still has this element in the same place among its neighbours.
-    /// One whose name is unique needs no neighbours to be told apart.
+    /// One whose name is and was the only one of its kind needs no neighbours to be told apart, such as a play button beside a clock.
     func isInPlace(_ id: String, name: (Element) -> String) -> Bool {
         guard let number = Int(id), let element = elements[number] else { return false }
         if known.contains(where: { $0.id == number }) { return true }
-        return known.contains { $0.element == element } && known.filter { name($0.element) == name(element) }.count == 1
+        return !ambiguous.contains(number) && known.contains { $0.element == element } && known.filter { name($0.element) == name(element) }.count == 1
     }
-    var hasWhole: Bool { !known.isEmpty }
 
     mutating func add(_ map: ShotMap) -> Int {
         lastShot += 1
@@ -95,6 +98,7 @@ struct Versions<Element: Hashable> {
     mutating func forget() {
         invalidate()
         known = []
+        ambiguous = []
     }
 
     func element(_ id: String) throws -> Element {
@@ -332,7 +336,6 @@ final class Screen {
 
     /// Reads again right before a click: the row a button belongs to may have become another one since.
     func confirm(_ id: String) throws {
-        guard versions.hasWhole else { return }  // only what the user circled was read; there is nothing to compare with
         _ = try look()
         guard versions.isInPlace(id, name: Self.name) else { throw Versions<Node>.stale }
     }

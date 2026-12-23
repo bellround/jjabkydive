@@ -481,7 +481,13 @@ final class Actions {
         clicked = nil
         if let id = args["element"] as? String {
             let node = try screen.versions.element(id)
-            if !Screen.editable.contains(node.role) { try screen.confirm(id) }
+            if !Screen.editable.contains(node.role) {
+                try screen.confirm(id)
+                // Reading can take a while; the user may have stepped in or changed apps.
+                guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+                guard isAway == away else { throw Failure("The user changed apps just now. Call look and go on.") }
+                if !away { try requireFront() }
+            }
             guard node.element.role == node.role, node.element.label == node.label else { throw Versions<Node>.stale }
             clicked = node.element
             var names: CFArray?

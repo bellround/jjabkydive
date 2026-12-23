@@ -177,7 +177,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let strokes = zip(all, windows).filter { $1 == window }.map(\.0)
         var text = "", image: String?
-        do { text = try actions.screen.look(within: Drawing.areas(strokes)) } catch { text = (error as? Failure)?.text ?? error.localizedDescription }
+        do {
+            _ = try actions.screen.look()  // what a click on something circled is compared with
+            text = try actions.screen.look(within: Drawing.areas(strokes))
+        } catch { text = (error as? Failure)?.text ?? error.localizedDescription }
         do {
             let shot = try actions.screen.screenshot(strokes: strokes)
             text += "\n" + shot.text
@@ -469,6 +472,9 @@ func selfCheck() {
     _ = list.add(["d1", "a", "b", "c", "d2", "x", "f", "g", "u"], name: word)
     expect(list.isInPlace("\(old[0])", name: word) && !list.isInPlace("\(old[4])", name: word) && list.isInPlace("\(old[8])", name: word)
         && !list.isInPlace("\(old[5])", name: word), "before a click, a repeated button must still be in the same row")
+    let circled = list.add(["d2"], whole: false, name: word)
+    _ = list.add(["d2", "y", "g", "u"], name: word)
+    expect(!list.isInPlace("\(circled[0])", name: word), "being the only one left does not make a button the same one, circled or not")
     expect(Actions.count("가나", in: "가나 다 가나") == 2 && Actions.count("가나", in: "가") == 0, "copies of a pasted text")
     versions.forget()
     expect(Set(versions.add(["g", "h"]) { $0 }).isDisjoint(with: ids + after) && fails { _ = try versions.element("\(ids[6])") }, "after the user stepped in no old id returns")
