@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ServiceManagement
 
 @main
 enum Main {
@@ -80,6 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if drawFailed { show("그리기 단축키 ⌥⇧D를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
         askPermissions()
         _ = startTap()
+        // On by default, but only once: turning it off, here or in System Settings, has to stick.
+        if !UserDefaults.standard.bool(forKey: "loginAsked") { setLogin(true) }
     }
 
     func applicationWillTerminate(_ note: Notification) {
@@ -93,6 +96,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !trusted || !capture {
             show("화면을 보고 조작하려면 시스템 설정 > 개인정보 보호 및 보안에서 '손쉬운 사용'과 '화면 및 시스템 오디오 녹음'에 Jjabkydive를 켜줘. 켠 다음 앱을 다시 실행해줘.")
         }
+    }
+
+    private var opensAtLogin: Bool { SMAppService.mainApp.status == .enabled }
+
+    private func setLogin(_ on: Bool) {
+        do {
+            on ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister()
+            UserDefaults.standard.set(true, forKey: "loginAsked")
+            if on, !opensAtLogin { show("시스템 설정 > 일반 > 로그인 항목 및 확장 프로그램에서 Jjabkydive를 허용해줘.") }
+        } catch { show("자동 실행 설정을 바꾸지 못했어. (\(error.localizedDescription))") }
     }
 
     // MARK: Chat
@@ -356,6 +369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (id, title) in Self.models { add(title, to: models, #selector(pickModel), id, on: id == model) }
         for key in HotKey.all { add(key.name, to: keys, #selector(pickHotKey), key.name, on: key.name == hotKey.name) }
         menu.addItem(.separator())
+        add("로그인할 때 자동 실행", to: menu, #selector(toggleLogin), on: opensAtLogin)
         add("종료", to: menu, #selector(quit))
     }
 
@@ -368,6 +382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(item.representedObject, forKey: "hotkey")
         registerHotKey()
     }
+    @objc private func toggleLogin() { setLogin(!opensAtLogin) }
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func newChat() {
         finish()
