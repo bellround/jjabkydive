@@ -1,6 +1,11 @@
 """Run: uv run test_agent.py"""
 
 import asyncio
+import json
+import stat
+import tempfile
+import time
+from pathlib import Path
 
 import agent as A
 
@@ -279,6 +284,56 @@ async def test_steps():
     s = Swift("never", element=field)
     s.on_clicked = False
     await s.agent.steps({"steps": [{"keys": ["tab"]}, {"text": "a"}]})  # no click, nothing to compare with
+
+
+async def test_record():
+    with tempfile.TemporaryDirectory() as folder:
+        s = Swift("risky", [{"rejected": True}], element={"role": "AXTextArea", "label": "메모"})
+        s.agent.history = Path(folder) / "history"
+        s.agent.history.mkdir()
+        (s.agent.history / "2020-01-01.jsonl").write_text("old")
+        (s.agent.history / "notes.txt").write_text("not ours")
+        await s.agent.steps({"steps": [{"element": "1", "text": "안녕\n둘째"}]})
+        await refused(s.agent.act("press_key", {"key": "enter"}))
+        [file] = s.agent.history.glob("*.jsonl")  # the old one is gone
+        assert file.stem == time.strftime("%Y-%m-%d") and stat.S_IMODE(file.stat().st_mode) == 0o600
+        assert (s.agent.history / "notes.txt").exists()
+        lines = [json.loads(line) for line in file.read_text().splitlines()]
+        assert [(e["kind"], e["text"]) for e in lines] == [
+            ("did", "Discord에서 '메모' 누르기"), ("did", "Discord에 입력: 안녕\n둘째"),
+            ("refused", "Discord에서 Enter 누르기 (선택된 요소: '메모') (실행 안 함)")]
+        s.agent.history = Path("/dev/null/x")
+        s.agent.record("did", "a")  # not being able to write must not stop anything
+
+
+async def test_answers_are_recorded():
+    class Claude:
+        words, fail = ["안", "녕"], False
+
+        async def query(self, prompt): ...
+
+        async def set_model(self, model): ...
+
+        async def interrupt(self): ...
+
+        async def disconnect(self): ...
+
+        async def receive_response(self):
+            for word in self.words:
+                yield A.StreamEvent(uuid="", session_id="", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": word}})
+            if self.fail:
+                raise RuntimeError("끊김")
+
+    with tempfile.TemporaryDirectory() as folder:
+        s = Swift("never")
+        s.agent.history, s.agent.client = Path(folder), Claude()
+        for task in (2, 3):
+            s.agent.client.fail = task == 3
+            await s.agent.handle({"type": "ask", "task": task, "text": "인사해", "approval": "never"})
+            await s.agent.running
+        [file] = Path(folder).iterdir()
+        kinds = [(e["kind"], e["text"]) for e in map(json.loads, file.read_text().splitlines())]
+        assert kinds == [("ask", "인사해"), ("said", "안녕"), ("ask", "인사해"), ("said", "안녕"), ("error", "끊김")], kinds
 
 
 def test_changes():

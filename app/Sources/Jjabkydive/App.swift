@@ -362,6 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         add("입력창 열기", to: menu, #selector(openBar))
         add("마지막 답변 다시 보기", to: menu, #selector(showAgain))
+        add("작업 기록 보기", to: menu, #selector(openHistory))
         add("화면에 그리기 (⌥⇧D)", to: menu, #selector(toggleDrawing))
         add("위치 처음으로", to: menu, #selector(resetPlace))
         add("새 대화", to: menu, #selector(newChat))
@@ -377,6 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openBar() { panels.openBar() }
+    @objc private func openHistory() { panels.history.open() }
     @objc private func resetPlace() { panels.resetPlace() }
     @objc private func showAgain() { if !busy, !view.answer.isEmpty { panels.linger() } }
     @objc private func pickMode(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "mode") }
@@ -465,6 +467,9 @@ func selfCheck() {
     let red = picture(spot, NSColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 1)), green = picture(spot, NSColor(red: 0.2, green: 0.5, blue: 0.2, alpha: 1))
     expect(!Screen.samePatch(red, green, x: 100, y: 50), "a colour change is noticed")
     expect(Screen.samePatch(empty, caret, x: 100, y: 50), "a blinking cursor is not a change")
+
+    let record = Entry.parse(Data("{\"time\": 1.5, \"kind\": \"did\", \"text\": \"a\"}\n{\"time\": 2, \"ki".utf8))
+    expect(record == [Entry(time: 1.5, kind: .did, text: "a")], "a half-written line of the record is skipped")
 
     let safety = Safety()
     safety.prepare()

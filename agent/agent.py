@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from claude_agent_sdk import (
 
 CLAUDE = Path.home() / ".local/bin/claude"
 WORKDIR = Path.home() / "Library/Application Support/jjabkydive"
+KEEP_DAYS = 30
 
 SYSTEM_PROMPT = """\
 You are jjabkydive, an assistant living in a small chat window at the top right of the user's Mac.
@@ -287,6 +289,13 @@ def ranges(numbers: list[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
+def summary(name: str, args: dict, info: dict) -> str:
+    """One entry of the record."""
+    if name == "type_text":
+        return f"{clean(info['app']['name'])}에 입력: {args['text']}"
+    return describe(name, args, info).split(". 뒤쪽 Enter")[0]
+
+
 @dataclass
 class Plan:
     apps: dict[str, str]  # bundle id -> name
@@ -340,12 +349,30 @@ class Agent:
     plan: Plan | None = None
     pending: dict[int, asyncio.Future] = field(default_factory=dict)
     next_id: int = 0
+    history: Path | None = None  # folder for the record of what was done, one file per day
     client: ClaudeSDKClient | None = None
     model: str = ""
     running: asyncio.Task | None = None
     region: bool = False  # whether the last screenshot was only a part
     seen: str | None = None  # the window text Claude knows, which changes are measured against
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one tool at a time
+
+    def record(self, kind: str, text: str) -> None:
+        """For the user to read later. Never sent to Claude. A full disk must not stop the work."""
+        if not self.history or not text.strip():
+            return
+        try:
+            self.history.mkdir(parents=True, exist_ok=True, mode=0o700)
+            now = time.time()
+            day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))
+            for old in self.history.glob("????-??-??.jsonl"):
+                if old.stem < day(now - KEEP_DAYS * 86400):
+                    old.unlink()
+            file = os.open(self.history / f"{day(now)}.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(file, "w", encoding="utf-8") as out:
+                out.write(json.dumps({"time": now, "kind": kind, "text": text}, ensure_ascii=False) + "\n")
+        except OSError as e:
+            print("record failed:", e, file=sys.stderr)
 
     # --- requests to Swift ---
 
@@ -419,16 +446,27 @@ class Agent:
                 info = (await self.call("describe", {"tool": name, **args}))["info"]
             if not info.get("on_clicked"):
                 raise Refused("The cursor is not in what was clicked, so nothing was typed. Check the screen, then type in a separate call.")
-        if decide(self.mode, self.plan, name, args, info):
-            await self.ask_user(describe(name, args, info) + ("진행할까?" if name == "type_text" else ". 진행할까?"))
-            # The answer may take a while. Only what the user was shown may run.
-            if (await self.call("describe", {"tool": name, **args}))["info"] != info:
-                raise Refused("The screen changed while the user was deciding. Call look and start again.")
+        what = summary(name, args, info)
+        try:
+            if decide(self.mode, self.plan, name, args, info):
+                await self.ask_user(describe(name, args, info) + ("진행할까?" if name == "type_text" else ". 진행할까?"))
+                # The answer may take a while. Only what the user was shown may run.
+                if (await self.call("describe", {"tool": name, **args}))["info"] != info:
+                    raise Refused("The screen changed while the user was deciding. Call look and start again.")
+        except Refused:
+            self.record("refused", what + " (실행 안 함)")
+            raise
         app = clean(info["app"]["name"])
         self.status({"click": f"{app}에서 클릭 중", "type_text": f"{app}에 입력 중", "press_key": f"{app}에서 키 누르는 중",
                      "press_keys": f"{app}에서 키 누르는 중",
                      "scroll": f"{app}에서 스크롤 중", "open_app": f"{app} 여는 중"}[name])
-        return await self.call(name, args)
+        try:
+            answer = await self.call(name, args)
+        except Refused:
+            self.record("failed", what + " (끝까지 못 함)")  # some of the keys may have gone through
+            raise
+        self.record("did", what)
+        return answer
 
     async def steps(self, args: dict) -> dict:
         """Several actions in one call. Each one passes the same checks as when it is called alone."""
@@ -579,8 +617,9 @@ class Agent:
             await client.disconnect()
 
     async def answer(self, msg: dict) -> None:
-        task = msg["task"]
-        said, self.seen, self.region = False, None, False
+        task, failure = msg["task"], ""
+        said, self.seen, self.region = [], None, False
+        self.record("ask", msg["text"])
         try:
             await self.connect(msg.get("model") or "sonnet")
             if self.stopped:
@@ -594,9 +633,10 @@ class Agent:
                 if isinstance(m, StreamEvent) and not self.stopped:
                     event = m.event
                     if event["type"] == "content_block_start" and event["content_block"]["type"] == "text" and said:
+                        said.append("\n\n")
                         self.emit({"type": "delta", "task": task, "text": "\n\n"})
                     elif event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta":
-                        said = True
+                        said.append(event["delta"]["text"])
                         self.emit({"type": "delta", "task": task, "text": event["delta"]["text"]})
                 elif isinstance(m, SystemMessage) and m.subtype == "compact_boundary":
                     self.seen = None  # the summary may have lost the screen
@@ -611,9 +651,15 @@ class Agent:
                     raise RuntimeError(f"Claude 오류: {clean(m.result or m.subtype, 200)}")
         except Exception as e:
             if not self.stopped:
-                self.emit({"type": "error", "task": task, "message": str(e) or type(e).__name__})
+                failure = str(e) or type(e).__name__
+                self.emit({"type": "error", "task": task, "message": failure})
             await self.disconnect()  # start clean next time
         finally:
+            self.record("said", "".join(said).strip())
+            if failure:
+                self.record("error", failure)
+            elif self.stopped:
+                self.record("stopped", "멈춤")
             self.stopped = True
             self.plan = None
             self.emit({"type": "done", "task": task})
@@ -783,7 +829,7 @@ async def main() -> None:
     drop_other_credentials(os.environ)
     out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
     os.dup2(2, 1)  # a stray print must not corrupt the protocol
-    agent = Agent(lambda m: out.write(json.dumps(m, ensure_ascii=False) + "\n"))
+    agent = Agent(lambda m: out.write(json.dumps(m, ensure_ascii=False) + "\n"), history=WORKDIR / "history")
     reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     while line := await reader.readline():

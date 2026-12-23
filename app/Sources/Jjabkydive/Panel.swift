@@ -111,6 +111,7 @@ class SoftPanel: NSPanel {
 final class Panels {
     let model = PanelModel()
     let bar = SoftPanel(takesKeys: true), box = SoftPanel(takesKeys: false)
+    let history = HistoryPanel()
     private var hideTimer: Timer?
     private var dragFrom: NSPoint?
     var isDragged: Bool { dragFrom != nil }
@@ -189,11 +190,11 @@ final class Panels {
     }
 
     func contains(_ point: NSPoint) -> Bool {
-        [bar, box].contains { $0.isVisible && $0.frame.contains(point) }
+        [bar, box].contains { $0.isVisible && $0.frame.contains(point) } || history.isOnTop(at: point)
     }
 
     var passThrough = false {
-        didSet { [bar, box].forEach { $0.ignoresMouseEvents = passThrough } }
+        didSet { [bar, box, history].forEach { $0.ignoresMouseEvents = passThrough } }
     }
 
     /// Stays until `linger` or `hideBox`.
