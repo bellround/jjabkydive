@@ -22,6 +22,14 @@ final class Safety {
     var quiet: Bool { locked { Date().timeIntervalSince(_lastInput) > 0.7 } }
     /// The app Claude works in. What the user does in other apps does not matter.
     var target: pid_t? { get { locked { _target } } set { locked { _target = newValue } } }
+    /// For a running task. False when it was stopped meanwhile: a newer task may already have its own target.
+    func retarget(_ pid: pid_t, _ task: Int) -> Bool {
+        locked {
+            guard _running, _task == task else { return false }
+            _target = pid
+            return true
+        }
+    }
 }
 
 /// Everything Claude can do to the Mac goes through `run`, on one serial queue.
@@ -33,6 +41,7 @@ final class Actions {
     let safety = Safety()
     private var seenFocus: Node?  // what the approval check was told about the keyboard focus
     private var clicked: AXUIElement?  // the last element clicked by id
+    private var describedAway = false  // whether the approval check knew that newlines would be typed as keys
     private var focusChanges = 0  // tells two elements with the same name apart
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
@@ -127,6 +136,8 @@ final class Actions {
             seenFocus = focus
             info["focus"] = focusChanges
             info["on_clicked"] = isOnClicked(focus?.element)
+            describedAway = isAway
+            info["away"] = describedAway
             if let seenFocus { info["element"] = ["role": seenFocus.role, "label": seenFocus.label] }
         }
         return info
@@ -346,16 +357,38 @@ final class Actions {
             throw Failure("The keyboard focus is not in a text field. Click the field first.")
         }
         let isLine = field.role != "AXTextArea"
+        if !isLine, text.contains(where: \.isNewline) {
+            let bundle = (try screen.requireTarget().bundleIdentifier ?? "").lowercased()
+            // A pasted line break stays text; here it may have to be a key, which runs commands in a terminal.
+            guard !Self.terminals.contains(where: { bundle.hasPrefix($0) }) else {
+                throw Failure("Line breaks cannot be typed into a terminal or code editor while the user is in another app. Type one line without them.")
+            }
+            guard describedAway else { throw Failure("The user went to another app just now. Nothing was typed. Try again.") }
+        }
         for (index, character) in text.enumerated() {
             do {
                 try requireFocusAway(secureAllowed: false)
                 guard focusNode(try screen.requireTarget())?.element == field.element else { throw Failure("The cursor left the field. Call look.") }
             } catch let failure as Failure { throw Failure("Stopped after \(index) of \(text.count) characters. " + failure.text) }
-            // Enter alone would send a message in many apps.
-            if character.isNewline, !isLine { try postAway(kVK_Return, .maskShift, nil, task) } else {
+            if character.isNewline, !isLine {
+                // Enter alone would send a message in many apps. Without any key is best, where the app supports it.
+                if try !insertAway("\n", in: field.element, task) { try postAway(kVK_Return, .maskShift, nil, task) }
+            } else {
                 try postAway(kVK_ANSI_A, [], character.isNewline ? " " : String(character), task)
             }
         }
+    }
+
+    /// Native fields take text directly; web pages report success but ignore it.
+    private func insertAway(_ text: String, in field: AXUIElement, _ task: Int) throws -> Bool {
+        try check(task)
+        let before: String? = field.get(kAXValueAttribute)
+        guard before != nil, AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success else { return false }
+        for _ in 0..<4 {
+            if (field.get(kAXValueAttribute) as String?) != before { return true }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return false
     }
 
     private func pressAway(_ combos: [String], _ task: Int) throws {
@@ -615,6 +648,11 @@ final class Actions {
         throw Failure("No app named \(wanted).")
     }
 
+    private func setTarget(_ app: NSRunningApplication, _ task: Int) throws {
+        guard safety.retarget(app.processIdentifier, task) else { throw Failure("The user stopped this task.") }
+        screen.target = app
+    }
+
     /// The only way the target changes.
     private func open(_ wanted: String, front: Bool, _ task: Int) throws -> String {
         let app = try Self.find(wanted)
@@ -626,8 +664,7 @@ final class Actions {
         if !front, let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle).first(where: { $0.isFinishedLaunching }) {
             let element = AXUIElement.app(running.processIdentifier)
             if element.child(kAXFocusedWindowAttribute) ?? element.child(kAXMainWindowAttribute) != nil {
-                screen.target = running
-                safety.target = running.processIdentifier
+                try setTarget(running, task)
                 return "\(app.name) is now the target."
             }
         }
@@ -642,8 +679,7 @@ final class Actions {
                     : NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle).first { $0.isFinishedLaunching }
             }
             if let found, found.bundleIdentifier == app.bundle {
-                screen.target = found
-                safety.target = found.processIdentifier
+                try setTarget(found, task)
                 Thread.sleep(forTimeInterval: 0.5)
                 return "\(app.name) is now the target."
             }

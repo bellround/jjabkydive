@@ -149,6 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let current = task, mode = mode, model = model
         Actions.queue.async { [self] in
             actions.screen.target = target
+            actions.safety.target = target?.processIdentifier  // again, after anything the old task still had in this queue
             actions.screen.forget()
             let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
             let circled = strokes.isEmpty ? nil : circled(strokes, on: drawnOn)
@@ -491,7 +492,9 @@ func selfCheck() {
     expect(safety.allows(3) && !safety.allows(2), "only the current task may act")
     safety.intervened()
     expect(safety.needsLook && !safety.quiet, "stepping in pauses and asks for a new look")
+    safety.target = 10
+    expect(safety.retarget(11, 3) && !safety.retarget(12, 2) && safety.target == 11, "an old task cannot change the target")
     safety.block()
-    expect(!safety.allows(3), "stop blocks at once")
+    expect(!safety.allows(3) && !safety.retarget(12, 3) && safety.target == 11, "stop blocks at once")
     expect((try? Actions.keyCode("cmd+Shift+a"))?.0 == kVK_ANSI_A && fails { _ = try Actions.keyCode("hyper+a") } && fails { _ = try Actions.keyCode("enter+") }, "key names")
 }

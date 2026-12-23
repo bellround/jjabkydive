@@ -200,6 +200,8 @@ def risks(name: str, args: dict, info: dict) -> list[tuple[str, str]]:
     if name == "type_text":
         if info.get("terminal") and NEWLINE.search(args["text"]):
             return [("terminal_newline", "")]
+        if info.get("away") and NEWLINE.search(args["text"]):
+            return [("enter", "")]  # in the background a line break may have to be typed as shift+enter
         return [("type_text", "")] if flagged else []
     return []
 
@@ -236,7 +238,9 @@ def describe(name: str, args: dict, info: dict) -> str:
             text += ". 뒤쪽 Enter나 Space가 무엇을 누를지는 확인할 수 없음"
         return text
     if name == "type_text":
-        warn = "\n줄바꿈이 있어 터미널이면 명령이 바로 실행될 수 있음." if risks(name, args, info) and NEWLINE.search(args["text"]) else ""
+        warn = ""
+        if risks(name, args, info) and NEWLINE.search(args["text"]):
+            warn = "\n줄바꿈이 있어 터미널이면 명령이 바로 실행될 수 있음." if info.get("terminal") else "\n줄바꿈을 Shift+Enter로 넣어서 앱에 따라 전송될 수 있음."
         return f"{app}에 아래 글 입력하기{warn}\n---\n{args['text']}\n---\n"
     return f"{app}에서 스크롤하기"
 

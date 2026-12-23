@@ -224,6 +224,8 @@ def test_risks():
     for newline in "\n\r\u2028":
         assert kind("type_text", {"text": f"ls{newline}"}, {"terminal": True}) == ["terminal_newline"]
     assert kind("type_text", {"text": "ls"}, {"terminal": True}) == []
+    assert kind("type_text", {"text": "a\nb"}, {"away": True}) == ["enter"] and kind("type_text", {"text": "a"}, {"away": True}) == []
+    assert "Shift+Enter" in A.describe("type_text", {"text": "a\nb"}, {"app": DISCORD, "away": True})
 
 
 async def test_press_keys():
