@@ -181,7 +181,7 @@ def test_risks():
             args = {**args, "key": A.canonical_key(args["key"])}
         return [k for k, _ in A.risks(name, args, info)]
 
-    for label in ("전송", "메시지 보내기", "Send", "Delete file", "게시하기", "결제"):
+    for label in ("전송", "메시지 보내기", "Send", "Delete file", "게시하기", "결제", "Allow", "OK", "동의하고 계속", "설치"):
         assert kind("click", {}, button(label)) == ["button"], label
     assert kind("click", {}, button("설정")) == [] and kind("click", {"risky": True}, button("설정")) == ["button"]
     assert kind("click", {}, button(" ")) == ["coordinate_click"]

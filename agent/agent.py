@@ -65,9 +65,9 @@ YES = {"응", "ㅇㅇ", "어", "네", "넵", "예", "그래", "좋아", "ㅇㅋ"
 
 # ponytail: keyword match on names, so an unusually named button slips through; Claude's own flag is the second net.
 RISKY_WORDS = re.compile(
-    r"전송|보내|송신|발송|삭제|지우|제거|비우|휴지통|결제|구매|주문|송금|이체|게시|발행|공유|제출|등록|업로드|답글|댓글|탈퇴|초기화|실행|배포|병합"
+    r"전송|보내|송신|발송|삭제|지우|제거|비우|휴지통|결제|구매|주문|송금|이체|게시|발행|공유|제출|등록|업로드|답글|댓글|탈퇴|초기화|실행|배포|병합|확인|허용|승인|동의|수락|설치|권한"
     r"|\b(send|submit|delete|remove|erase|discard|trash|empty|pay|buy|purchase|order|checkout|transfer|post|publish|share"
-    r"|reply|comment|tweet|upload|deploy|merge|push|run|reset|unsubscribe|leave|confirm)\b",
+    r"|reply|comment|tweet|upload|deploy|merge|push|run|reset|unsubscribe|leave|confirm|ok|okay|allow|accept|authorize|approve|agree|grant|install)\b",
     re.I,
 )
 NEWLINE = re.compile(r"[\n\r\v\f\x85\u2028\u2029]")
