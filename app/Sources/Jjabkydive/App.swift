@@ -17,8 +17,8 @@ enum Main {
 struct HotKey {
     let name: String, code: Int, carbon: Int, flags: CGEventFlags
     static let all = [
-        HotKey(name: "⌃⇧Space", code: kVK_Space, carbon: controlKey | shiftKey, flags: [.maskControl, .maskShift]),
         HotKey(name: "⌥⇧Space", code: kVK_Space, carbon: optionKey | shiftKey, flags: [.maskAlternate, .maskShift]),
+        HotKey(name: "⌃⇧Space", code: kVK_Space, carbon: controlKey | shiftKey, flags: [.maskControl, .maskShift]),
         HotKey(name: "⌥Space", code: kVK_Space, carbon: optionKey, flags: .maskAlternate),
         HotKey(name: "⌃Space", code: kVK_Space, carbon: controlKey, flags: .maskControl),
     ]
