@@ -171,6 +171,8 @@ def test_risks():
         assert kind("press_key", {"key": key}, text) == ["key"], key
     for key in ("tab", "escape", "down", "shift+left", "shift+cmd+Z", "cmd+shift+z"):
         assert kind("press_key", {"key": key}, {}) == [], key
+    for key in ("cmd+down", "alt+up"):
+        assert kind("press_key", {"key": key}, {}) == ["key"] and kind("press_key", {"key": key}, text) == [], key
     assert kind("press_key", {"key": "e"}, {}) == ["key"] and kind("press_key", {"key": "e"}, text) == []
     for bad in ("enter+", "cmd++enter", "+enter", "", "fn+a", "enter+a", "hyper+x"):
         try:

@@ -149,7 +149,9 @@ def risks(name: str, args: dict, info: dict) -> list[tuple[str, str]]:
                 return [("coordinate_click", "")]
             return [("button", label)] if flagged or RISKY_WORDS.search(label) else []
         if mods:
-            safe = args["key"] in SAFE_COMBOS or (key in MOVE_KEYS and "ctrl" not in mods)
+            # cmd+down opens files in Finder; only inside text do these just move the cursor.
+            moves = key in MOVE_KEYS and "ctrl" not in mods and (in_text or mods == {"shift"})
+            safe = args["key"] in SAFE_COMBOS or moves
         else:
             safe = len(key) > 1 or in_text  # a bare letter outside a text field is a shortcut
         return [] if safe and not flagged else [("key", args["key"])]

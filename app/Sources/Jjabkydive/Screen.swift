@@ -133,8 +133,14 @@ final class Screen {
                                    "org.chromium", "com.vivaldi", "com.operasoftware", "com.naver.Whale", "aside"]
 
     var target: NSRunningApplication?
-    var versions = Versions<Node>()
+    private(set) var versions = Versions<Node>()
+    private var pictures: [Int: CGImage] = [:]  // what Claude saw, by screenshot version
     private var awake: Set<pid_t> = []
+
+    func invalidate() {
+        versions.invalidate()
+        pictures.removeAll()
+    }
 
     func requireTarget() throws -> NSRunningApplication {
         guard AXIsProcessTrusted() else {
@@ -225,6 +231,46 @@ final class Screen {
     }
 
     func screenshot() throws -> (text: String, jpeg: String) {
+        let (map, image) = try capture()
+        guard let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
+            throw Failure("Could not encode the screenshot.")
+        }
+        let version = versions.add { _ in .shot(map) }
+        pictures[version] = image
+        return ("screenshot version: \(version), \(image.width)x\(image.height) pixels", jpeg.base64EncodedString())
+    }
+
+    /// A coordinate means "what was drawn there". Refuses when something else is there now.
+    func point(version: Int, x: Double, y: Double) throws -> CGPoint {
+        let map = try versions.shot(version)
+        guard let point = map.point(x: x, y: y) else { throw Failure("That point is outside the screenshot.") }
+        let (nowMap, now) = try capture()
+        guard nowMap == map, let before = pictures[version], Self.samePatch(before, now, x: x, y: y) else {
+            throw Failure("The picture around that point has changed. Take a new screenshot.")
+        }
+        return point
+    }
+
+    /// Compares the 80x80 pixels around a point. Tolerates a blinking cursor, not a different button.
+    static func samePatch(_ a: CGImage, _ b: CGImage, x: Double, y: Double) -> Bool {
+        let side = 80
+        func gray(_ image: CGImage) -> [UInt8]? {
+            let area = CGRect(x: x - 40, y: y - 40, width: 80, height: 80).integral
+                .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            var pixels = [UInt8](repeating: 0, count: side * side)
+            guard let part = image.cropping(to: area),
+                  let context = CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+            context.draw(part, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return pixels
+        }
+        guard a.width == b.width, a.height == b.height, let first = gray(a), let second = gray(b) else { return false }
+        // ponytail: fixed threshold; loosen if animated apps refuse too often
+        let changed = zip(first, second).count { abs(Int($0) - Int($1)) > 24 }
+        return changed < side * side / 50
+    }
+
+    private func capture() throws -> (ShotMap, CGImage) {
         let target = try requireTarget()
         guard CGPreflightScreenCaptureAccess() else {
             throw Failure("Screen Recording permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 Jjabkydive를 켜고 앱을 다시 실행해줘.")
@@ -252,12 +298,7 @@ final class Screen {
             done.signal()
         }
         guard done.wait(timeout: .now() + 8) == .success else { throw Failure("The screenshot took too long.") }
-        let (map, image) = try result.get()
-        guard let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
-            throw Failure("Could not encode the screenshot.")
-        }
-        let version = versions.add { _ in .shot(map) }
-        return ("screenshot version: \(version), \(image.width)x\(image.height) pixels", jpeg.base64EncodedString())
+        return try result.get()
     }
 
     /// The element that receives typing, as the whole system sees it.

@@ -28,6 +28,7 @@ final class Actions {
     let screen = Screen()
     let safety = Safety()
     private var seenFocus: Node?  // what the approval check was told about the keyboard focus
+    private var focusChanges = 0  // tells two elements with the same name apart
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
     var passThrough: (Bool) -> Void = { _ in }
@@ -78,7 +79,10 @@ final class Actions {
             let node = try screen.versions.element(id)
             info["element"] = ["role": node.role, "label": node.label]
         } else if tool == "press_key" || tool == "type_text" {
-            seenFocus = focusNode(target)
+            let focus = focusNode(target)
+            if focus?.element != seenFocus?.element { focusChanges += 1 }
+            seenFocus = focus
+            info["focus"] = focusChanges
             if let seenFocus { info["element"] = ["role": seenFocus.role, "label": seenFocus.label] }
         }
         return info
@@ -127,7 +131,7 @@ final class Actions {
         case "open_app": note = try open(args["app"] as? String ?? "", task)
         default: throw Failure("Unknown tool \(tool).")
         }
-        screen.versions.invalidate()
+        screen.invalidate()
         Thread.sleep(forTimeInterval: 0.35)
         try check(task)
         // If the user stepped in meanwhile, keep it that way: Claude must look by itself.
@@ -189,10 +193,7 @@ final class Actions {
             guard let version = args["version"] as? Int, let x = args["x"] as? Double, let y = args["y"] as? Double else {
                 throw Failure("Give an element id, or version, x and y.")
             }
-            let map = try screen.versions.shot(version)
-            guard try screen.window().frame == map.window else { throw Versions<Node>.stale }
-            guard let point = map.point(x: x, y: y) else { throw Failure("That point is outside the screenshot.") }
-            try mouseClick(point, double, task)
+            try mouseClick(try screen.point(version: version, x: x, y: y), double, task)
         }
     }
 

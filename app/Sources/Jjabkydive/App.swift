@@ -106,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let current = task, mode = mode, model = model
         Actions.queue.async { [self] in
             actions.screen.target = target
-            actions.screen.versions.invalidate()
+            actions.screen.invalidate()
             let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
@@ -305,6 +305,20 @@ func selfCheck() {
     expect(fails { _ = try versions.element("\(tree):7") } && fails { _ = try versions.shot(shot) }, "acting drops old ids and coordinates")
     let next = versions.add { _ in .tree([7: "other"]) }
     expect(next > shot && fails { _ = try versions.element("\(tree):7") }, "old version numbers are never reused")
+
+    func picture(_ button: CGRect?) -> CGImage {
+        let context = CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(.white)
+        context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        context.setFillColor(.black)
+        if let button { context.fill(button) }
+        return context.makeImage()!
+    }
+    // Drawing counts from the bottom, screenshots from the top: y 240...260 is 40...60 from the top.
+    let empty = picture(nil), button = picture(CGRect(x: 90, y: 240, width: 40, height: 20)), caret = picture(CGRect(x: 100, y: 240, width: 1, height: 18))
+    expect(!Screen.samePatch(empty, button, x: 100, y: 50) && Screen.samePatch(empty, button, x: 300, y: 250), "a new button at the point is noticed")
+    expect(Screen.samePatch(empty, caret, x: 100, y: 50), "a blinking cursor is not a change")
 
     let safety = Safety()
     safety.begin(3)
