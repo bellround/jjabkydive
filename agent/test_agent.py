@@ -64,6 +64,14 @@ async def test_once_mode():
     assert s.ran == ["type_text"]
 
 
+async def test_other_app_needs_a_question():
+    s = Swift(replies=[NO])
+    await refused(s.agent.propose(plan(["Discord", "Notion"])))
+    assert "Notion" in s.questions[0]
+    await refused(s.agent.act("open_app", {"app": "Notion"}))
+    assert s.ran == []
+
+
 async def test_rejected_plan_allows_nothing_risky():
     s = Swift(replies=[NO])
     await refused(s.agent.propose(plan(risky=[{"app": "Discord", "kind": "enter"}])))

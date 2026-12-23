@@ -325,7 +325,9 @@ class Agent:
                     raise Refused(f"kind {r['kind']} needs the exact label.")
                 risky.append({"bundle": bundle, "kind": r["kind"], "label": label})
             plan = Plan(apps, risky)
-            if risky:  # a harmless plan is not worth interrupting the user
+            # Harmless work in the current app needs no question; anything a plan unlocks does.
+            current = (await self.call("describe", {"tool": "scroll"}))["info"]["app"]["bundle"]
+            if risky or set(apps) != {current}:
                 await self.ask_user(plan.question(str(args.get("steps", ""))))
             self.plan = plan
             return {"text": "Approved. Go ahead."}
