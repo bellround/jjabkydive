@@ -73,7 +73,8 @@ struct MarkView: View {
                     .padding(.horizontal, 11).padding(.vertical, 6)
                     .background(.white, in: Capsule())
                     .overlay(Capsule(style: .circular).stroke(color, style: StrokeStyle(lineWidth: 2, lineJoin: .round)))
-                    .frame(width: 280)
+                    // Near a screen edge the label leans to that edge, so it stays next to its circle.
+                    .frame(width: 280, alignment: ring.midX < 145 ? .leading : ring.midX > size.width - 145 ? .trailing : .center)
                     .position(x: min(max(ring.midX, 145), size.width - 145), y: labelBelow ? ring.maxY + 26 : ring.minY - 26)
             }
         }
