@@ -5,7 +5,7 @@ import Carbon.HIToolbox
 /// What the event tap (main thread) and the action queue both need to know.
 final class Safety {
     private let lock = NSLock()
-    private var _task = 0, _running = false, _needsLook = false, _lastInput = Date.distantPast
+    private var _task = 0, _running = false, _needsLook = false, _lastInput = Date.distantPast, _target: pid_t?
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
@@ -20,6 +20,8 @@ final class Safety {
     func looked() { locked { _needsLook = false } }
     var needsLook: Bool { locked { _needsLook } }
     var quiet: Bool { locked { Date().timeIntervalSince(_lastInput) > 0.7 } }
+    /// The app Claude works in. What the user does in other apps does not matter.
+    var target: pid_t? { get { locked { _target } } set { locked { _target = newValue } } }
 }
 
 /// Everything Claude can do to the Mac goes through `run`, on one serial queue.
@@ -87,9 +89,6 @@ final class Actions {
     /// Points at something without touching the app.
     private func show(_ args: [String: Any], _ task: Int) throws {
         try waitForSystemDialog(task)
-        guard Self.frontmost() == (try screen.requireTarget().processIdentifier) else {
-            throw Failure("The user is in another app now, so the circle would be in the wrong place.")
-        }
         let frame: CGRect
         if let id = args["element"] as? String {
             let node = try screen.versions.element(id)
@@ -105,6 +104,7 @@ final class Actions {
         var displays = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
         CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 16, &displays, &count)
         guard count > 0 else { throw Failure("That is not visible right now. It has to be scrolled into view first.") }
+        if isAway { try requireUncovered(CGPoint(x: frame.midX, y: frame.midY)) }
         try check(task)
         DispatchQueue.main.sync { mark(frame, args["label"] as? String ?? "") }
     }
@@ -159,32 +159,37 @@ final class Actions {
         guard DispatchQueue.main.sync(execute: tapWorks) else {
             throw Failure("Esc-to-stop is not available, so acting is off. Tell the user to turn on Accessibility for Jjabkydive.")
         }
-        while !safety.quiet || DispatchQueue.main.sync(execute: chatHasDraft) {
+        // Working behind the user's back, there is nothing to wait for: neither the pointer nor the keyboard is needed.
+        while !isAway, !safety.quiet || DispatchQueue.main.sync(execute: chatHasDraft) {
             try check(task)
             Thread.sleep(forTimeInterval: 0.1)
         }
         try waitForSystemDialog(task)
         guard !safety.needsLook else { throw Failure("The user stepped in, so the screen may have changed. Call look first.") }
 
-        // 2. The chat window must not catch what is meant for the app.
-        DispatchQueue.main.sync(execute: releaseFocus)
-        Thread.sleep(forTimeInterval: 0.05)
+        let away = isAway
+        if !away {
+            // 2. The chat window must not catch what is meant for the app.
+            DispatchQueue.main.sync(execute: releaseFocus)
+            Thread.sleep(forTimeInterval: 0.05)
 
-        // 3. Right app in front?
-        let alive = screen.target.map { !$0.isTerminated } ?? false
-        if alive || tool != "open_app" { try requireFront() }
+            // 3. Right app in front?
+            let alive = screen.target.map { !$0.isTerminated } ?? false
+            if alive || tool != "open_app" { try requireFront() }
+        }
 
         // 4 and 5. Per tool.
         var note = "Done."
         switch tool {
-        case "click": try click(args, task)
+        case "click": try click(args, away, task)
         case "type_text":
-            try requireFocus(secureAllowed: false)
-            try paste(args["text"] as? String ?? "", task)
-        case "press_key": try pressKeys([args["key"] as? String ?? ""], task)
-        case "press_keys": try pressKeys(args["keys"] as? [String] ?? [], task)
-        case "scroll": try scroll(args, task)
-        case "open_app": note = try open(args["app"] as? String ?? "", task)
+            try requireFocus(secureAllowed: false, away)
+            let text = args["text"] as? String ?? ""
+            try away ? typeAway(text, task) : paste(text, task)
+        case "press_key": try pressKeys([args["key"] as? String ?? ""], away, task)
+        case "press_keys": try pressKeys(args["keys"] as? [String] ?? [], away, task)
+        case "scroll": try away ? scrollAway(args, task) : scroll(args, task)
+        case "open_app": note = try open(args["app"] as? String ?? "", front: args["front"] as? Bool ?? false, task)
         default: throw Failure("Unknown tool \(tool).")
         }
         screen.invalidate()
@@ -205,8 +210,9 @@ final class Actions {
     }
 
     /// Many keys in one go. Every one is checked, since earlier ones may have moved the focus or the user may step in.
-    private func pressKeys(_ combos: [String], _ task: Int) throws {
+    private func pressKeys(_ combos: [String], _ away: Bool, _ task: Int) throws {
         guard !combos.isEmpty else { throw Failure("No keys given.") }
+        if away { return try pressAway(combos, task) }
         let codes = try combos.map(Self.keyCode)
         try typingLatin(codes) { try press(codes, task) }
     }
@@ -266,7 +272,7 @@ final class Actions {
     private func requireFront() throws {
         let target = try screen.requireTarget()
         guard Self.frontmost() == target.processIdentifier else {
-            throw Failure("The user is in another app now. Do not act. Tell the user to come back to \(target.localizedName ?? "the app") and say continue.")
+            throw Failure("The user went to another app just now. Call look and go on; it works in the background from here.")
         }
         guard !DispatchQueue.main.sync(execute: chatIsKey) else { throw Failure("The chat window still has the keyboard. Try again.") }
     }
@@ -276,13 +282,13 @@ final class Actions {
         DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     }
 
-    private func requireFocus(secureAllowed: Bool) throws {
+    private func requireFocus(secureAllowed: Bool, _ away: Bool = false) throws {
         let target = try screen.requireTarget()
         let now = focusNode(target)
         guard now?.element == seenFocus?.element, now?.role == seenFocus?.role, now?.label == seenFocus?.label else {
             throw Failure("The keyboard focus moved just now. Nothing was typed. Call look and try again.")
         }
-        try requireOwnFocus(secureAllowed: secureAllowed)
+        try away ? requireFocusAway(secureAllowed: secureAllowed) : requireOwnFocus(secureAllowed: secureAllowed)
     }
 
     /// The keyboard goes to the target app, and not into a password field.
@@ -300,7 +306,115 @@ final class Actions {
         }
     }
 
-    private func click(_ args: [String: Any], _ task: Int) throws {
+    // MARK: Working while the user is in another app
+    // Everything here goes to the target process alone. The pointer, the user's keyboard focus and the clipboard stay untouched.
+
+    /// The user is in another app than the one Claude works in.
+    private var isAway: Bool {
+        guard let target = screen.target, !target.isTerminated else { return false }
+        return Self.frontmost() != target.processIdentifier
+    }
+
+    private static let needsFront = Failure("This only works with the app in front, and the user is in another app. Use an element id or plain keys instead. "
+        + "If that is not possible, do the rest and tell the user what is left.")
+
+    private func requireFocusAway(secureAllowed: Bool) throws {
+        guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+        guard isAway else { throw Failure("The user came to this app just now. Call look and go on.") }
+        if let focus = focusNode(try screen.requireTarget())?.element {
+            if focus.isSecure && !secureAllowed { throw Failure("This is a password field. The user has to type it.") }
+        } else if !secureAllowed { throw Failure("Nothing in the app has the keyboard focus. Click a field first.") }
+    }
+
+    private func postAway(_ code: Int, _ flags: CGEventFlags, _ character: String?, _ task: Int) throws {
+        try check(task)
+        let pid = try screen.requireTarget().processIdentifier
+        for isDown in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: isDown) else { continue }
+            event.flags = flags
+            // Given as a character, so the user's input language does not matter.
+            if let units = character.map({ Array($0.utf16) }) { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
+            event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+            event.postToPid(pid)
+            Thread.sleep(forTimeInterval: 0.012)
+        }
+    }
+
+    /// One character at a time: web pages ignore longer strings in one key event.
+    private func typeAway(_ text: String, _ task: Int) throws {
+        guard let field = focusNode(try screen.requireTarget()), Screen.editable.contains(field.role) else {
+            throw Failure("The keyboard focus is not in a text field. Click the field first.")
+        }
+        let isLine = field.role != "AXTextArea"
+        for (index, character) in text.enumerated() {
+            do {
+                try requireFocusAway(secureAllowed: false)
+                guard focusNode(try screen.requireTarget())?.element == field.element else { throw Failure("The cursor left the field. Call look.") }
+            } catch let failure as Failure { throw Failure("Stopped after \(index) of \(text.count) characters. " + failure.text) }
+            // Enter alone would send a message in many apps.
+            if character.isNewline, !isLine { try postAway(kVK_Return, .maskShift, nil, task) } else {
+                try postAway(kVK_ANSI_A, [], character.isNewline ? " " : String(character), task)
+            }
+        }
+    }
+
+    private func pressAway(_ combos: [String], _ task: Int) throws {
+        for (index, combo) in combos.enumerated() {
+            let (code, flags) = try Self.keyCode(combo), harmless = [kVK_Tab, kVK_Return, kVK_Escape].contains(code)
+            do {
+                if index == 0 { try requireFocus(secureAllowed: harmless, true) } else {
+                    Thread.sleep(forTimeInterval: 0.03)
+                    try requireFocusAway(secureAllowed: harmless)
+                }
+                if flags.isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate]) {
+                    let letter = combo.split(separator: "+").last.map(String.init) ?? ""
+                    let character = letter.count == 1 ? (flags.contains(.maskShift) ? letter.uppercased() : letter) : nil
+                    try postAway(code, flags, character, task)
+                } else {
+                    // Shortcuts belong to the menu of the app in front. These can be done without it.
+                    guard let field = focusNode(try screen.requireTarget()), Screen.editable.contains(field.role) else { throw Self.needsFront }
+                    let length = (field.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
+                    switch combo {
+                    case "cmd+a": try select(CFRange(location: 0, length: length), in: field.element)
+                    case "cmd+up": try select(CFRange(location: 0, length: 0), in: field.element)
+                    case "cmd+down": try select(CFRange(location: length, length: 0), in: field.element)
+                    default: throw Self.needsFront
+                    }
+                }
+            } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
+        }
+    }
+
+    /// Checked afterwards: typing over a selection that did not happen would add text instead of replacing it.
+    private func select(_ range: CFRange, in field: AXUIElement) throws {
+        var wanted = range
+        guard let value = AXValueCreate(.cfRange, &wanted) else { throw Self.needsFront }
+        AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value)
+        for _ in 0..<10 {
+            var now = CFRange()
+            var raw: CFTypeRef?
+            if AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &raw) == .success, let raw,
+               CFGetTypeID(raw) == AXValueGetTypeID(), AXValueGetValue(raw as! AXValue, .cfRange, &now),
+               now.location == range.location, now.length == range.length { return }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        throw Self.needsFront
+    }
+
+    /// ponytail: whole pages only; the wheel needs the pointer
+    private func scrollAway(_ args: [String: Any], _ task: Int) throws {
+        guard let direction = args["direction"] as? String, ["up", "down"].contains(direction) else { throw Self.needsFront }
+        let pages = max(1, min(5, Int((args["amount"] as? Double ?? 10) / 20)))
+        for _ in 0..<pages {
+            try requireFocusAway(secureAllowed: true)
+            try postAway(direction == "up" ? kVK_PageUp : kVK_PageDown, [], nil, task)
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+    }
+
+    // MARK: Clicking, scrolling and typing in front
+
+    private func click(_ args: [String: Any], _ away: Bool, _ task: Int) throws {
         let double = args["double"] as? Bool ?? false
         clicked = nil
         if let id = args["element"] as? String {
@@ -315,12 +429,23 @@ final class Actions {
                 // A menu that stays open makes the call time out although it worked.
                 if result == .success || result == .cannotComplete { return }
             }
+            if away {
+                guard !double, Screen.editable.contains(node.role) else { throw Self.needsFront }
+                try check(task)
+                AXUIElementSetAttributeValue(node.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                for _ in 0..<10 where !isOnClicked(focusNode(try screen.requireTarget())?.element) { Thread.sleep(forTimeInterval: 0.05) }
+                guard isOnClicked(focusNode(try screen.requireTarget())?.element) else { throw Self.needsFront }
+                let end = (node.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
+                if !node.element.isSecure { try? select(CFRange(location: end, length: 0), in: node.element) }
+                return
+            }
             guard let frame = node.element.frame, frame.width > 0, frame.height > 0 else { throw Versions<Node>.stale }
             try mouseClick(CGPoint(x: frame.midX, y: frame.midY), double, task)
         } else {
             guard let version = args["version"] as? Int, let x = args["x"] as? Double, let y = args["y"] as? Double else {
                 throw Failure("Give an element id, or version, x and y.")
             }
+            guard !away else { throw Self.needsFront }
             try mouseClick(try screen.point(version: version, x: x, y: y), double, task)
         }
     }
@@ -491,22 +616,38 @@ final class Actions {
     }
 
     /// The only way the target changes.
-    private func open(_ wanted: String, _ task: Int) throws -> String {
+    private func open(_ wanted: String, front: Bool, _ task: Int) throws -> String {
         let app = try Self.find(wanted)
         try check(task)
+        guard !front || !isAway else {
+            throw Failure("The user is in another app, so nothing may jump in front of them. Do what is possible in the background and tell them what is left.")
+        }
+        // Opening an app that is already there could pull its window, or the user, to another desktop.
+        if !front, let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle).first(where: { $0.isFinishedLaunching }) {
+            let element = AXUIElement.app(running.processIdentifier)
+            if element.child(kAXFocusedWindowAttribute) ?? element.child(kAXMainWindowAttribute) != nil {
+                screen.target = running
+                safety.target = running.processIdentifier
+                return "\(app.name) is now the target."
+            }
+        }
         let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
+        config.activates = front
         NSWorkspace.shared.openApplication(at: app.url, configuration: config)
         for _ in 0..<80 {
             Thread.sleep(forTimeInterval: 0.1)
             try check(task)
-            let front = DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication }
-            if let front, front.bundleIdentifier == app.bundle {
-                screen.target = front
+            let found = DispatchQueue.main.sync {
+                front ? NSWorkspace.shared.frontmostApplication
+                    : NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle).first { $0.isFinishedLaunching }
+            }
+            if let found, found.bundleIdentifier == app.bundle {
+                screen.target = found
+                safety.target = found.processIdentifier
                 Thread.sleep(forTimeInterval: 0.5)
                 return "\(app.name) is now the target."
             }
         }
-        throw Failure("\(app.name) did not come to the front. The target did not change.")
+        throw Failure("\(app.name) did not open. The target did not change.")
     }
 }

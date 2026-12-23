@@ -78,7 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         registerHotKey()
         let drawID = EventHotKeyID(signature: 0x6A6A6162, id: 2)
         let drawFailed = RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(optionKey | shiftKey), drawID, GetApplicationEventTarget(), 0, &drawKeyRef) != noErr
-        panels.openBar()
+        panels.bar.orderFrontRegardless()  // without taking the keyboard from what the user is doing
         if drawFailed { show("그리기 단축키 ⌥⇧D를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
         askPermissions()
         _ = startTap()
@@ -144,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if target != front { target?.activate() }
         busy = true
         actions.safety.prepare()
+        actions.safety.target = target?.processIdentifier
         work("생각 중")
         let current = task, mode = mode, model = model
         Actions.queue.async { [self] in
@@ -320,20 +321,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard busy, event.getIntegerValueField(.eventSourceUserData) != Actions.marker else { return true }
         let safety = actions.safety
+        // Only what happens in Claude's app matters. In any other app the user just goes on working.
+        let atTarget = NSWorkspace.shared.frontmostApplication?.processIdentifier == safety.target
         switch type {
         case .keyDown:
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
-            if code == kVK_Escape { escape(); return false }
+            if code == kVK_Escape, atTarget || panels.bar.isKeyWindow { escape(); return false }
             let pressed = event.flags.intersection([.maskControl, .maskShift, .maskAlternate, .maskCommand])
-            if panels.bar.isKeyWindow || (code == hotKey.code && pressed == hotKey.flags) { safety.inputSeen() } else { safety.intervened() }
+            if !atTarget || panels.bar.isKeyWindow || (code == hotKey.code && pressed == hotKey.flags) { safety.inputSeen() } else { safety.intervened() }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel:
             // Event locations count from the top of the main screen, windows from its bottom.
             let top = NSScreen.screens.first?.frame.maxY ?? 0
-            let onChat = panels.isDragged || panels.contains(CGPoint(x: event.location.x, y: top - event.location.y))
-            onChat ? safety.inputSeen() : safety.intervened()
+            let point = CGPoint(x: event.location.x, y: top - event.location.y)
+            let onChat = panels.isDragged || panels.contains(point)
+            !onChat && Self.touches(safety.target, at: point, isFront: atTarget) ? safety.intervened() : safety.inputSeen()
         default: safety.inputSeen()  // moving the pointer pauses, but does not change the screen
         }
         return true
+    }
+
+    /// Whether a click there reaches the target app: one of its windows, or a menu while it is in front.
+    private static func touches(_ target: pid_t?, at point: NSPoint, isFront: Bool) -> Bool {
+        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        guard let window = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(max(0, number))) as? [[String: Any]])?.first else { return isFront }
+        return window[kCGWindowOwnerPID as String] as? pid_t == target || (isFront && window[kCGWindowLayer as String] as? Int != 0)
     }
 
     // MARK: Menu

@@ -60,6 +60,10 @@ look again after an action. Ids listed as gone and coordinates from before the a
 - When a tool is refused, follow what the refusal says. Never look for another way to get the same effect.
 - Never type into password fields. Ask the user to do it.
 
+The user may go on working in another app meanwhile. Then everything happens in the background, which is fine: go on until it is done. \
+Pictures and coordinates cannot be clicked there; use element ids and keys. open_app also works in the background, so the user keeps \
+the app they are in. Pass front=true only when the user asks to see it.
+
 Being fast. Every tool call costs the user a second and part of their quota, so make few:
 - Use `steps` whenever you already know more than one thing to do on this screen: a whole form (fields, checkboxes and the final \
 button), several items of a list, click plus type. Leave for the next call only what is not on the screen yet, such as the items of \
@@ -582,8 +586,9 @@ class Agent:
                  schema(["direction"], direction={"type": "string", "enum": ["up", "down", "left", "right"]},
                         amount={**number, "description": "lines, default 10"},
                         element={**string, "description": "scroll over this element"}))(wrap(lambda a: self.act("scroll", a))),
-            tool("open_app", "Open or switch to an app and make it the target.",
-                 schema(["app"], app={**string, "description": "name or bundle id"}))(wrap(lambda a: self.act("open_app", a))),
+            tool("open_app", "Open an app and make it the target, in the background unless front is true.",
+                 schema(["app"], app={**string, "description": "name or bundle id"},
+                        front={**boolean, "description": "bring it in front of what the user is doing"}))(wrap(lambda a: self.act("open_app", a))),
             tool("propose_plan", "Declare the apps and risky actions of the task. Asks the user when there are risky ones.",
                  schema(["steps", "apps", "risky"], steps={**string, "description": "one or two short sentences"},
                         apps={"type": "array", "items": string},

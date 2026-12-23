@@ -183,7 +183,7 @@ final class Screen {
     private(set) var versions = Versions<Node>()
     private var lastCrop: (region: CGRect, scale: CGFloat)?  // what `then: screenshot` shows again
     private var pictures: [Int: CGImage] = [:]  // what Claude saw, by screenshot version
-    private var awake: Set<pid_t> = []
+    private var awake: Set<pid_t> = [], web: Set<pid_t> = []  // apps whose content is a web page
 
     func invalidate() {
         versions.invalidate()
@@ -234,20 +234,27 @@ final class Screen {
     }
 
     /// Chromium and Electron build their accessibility tree only when asked.
-    private func wake(_ target: NSRunningApplication) {
-        guard awake.insert(target.processIdentifier).inserted else { return }
+    private func wake(_ target: NSRunningApplication) -> Bool {
+        guard awake.insert(target.processIdentifier).inserted else { return false }
         let app = AXUIElement.app(target.processIdentifier)
         let isElectron = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
         let id = (target.bundleIdentifier ?? "").lowercased()
         let isChromium = Self.chromium.contains { id.contains($0.lowercased()) }
         if isChromium { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
-        if isElectron || isChromium { Thread.sleep(forTimeInterval: 1) }
+        guard isElectron || isChromium else { return false }
+        web.insert(target.processIdentifier)
+        Thread.sleep(forTimeInterval: 1)
+        return true
     }
 
     /// With `marks`, lists only what the user drew around.
     func look(within marks: [CGRect]? = nil) throws -> String {
         let target = try requireTarget()
-        wake(target)
+        var tries = wake(target) ? 6 : 1  // the page can come later than the window around it
+        while tries > 1, !hasPage(try window()) {
+            tries -= 1
+            Thread.sleep(forTimeInterval: 0.5)
+        }
         let window = try self.window()
         let bounds = window.frame ?? .infinite
         var nodes: [Node] = [], lines: [String] = [], size = 0, visited = 0, cut = false
@@ -303,8 +310,20 @@ final class Screen {
         var text = "app: \(target.localizedName ?? "?")\nwindow: \(Self.short(window.label, 200))\n"
         text += zip(ids, lines).map { "\($0) \($1)" }.joined(separator: "\n")
         if cut { text += "\n(cut: more on screen than fits; scroll or take a screenshot)" }
+        if marks == nil, web.contains(target.processIdentifier), !hasPage(window) {
+            text += "\n(The content is hidden behind other windows, so it cannot be read. Ask the user to keep the window visible, for example beside theirs or on another monitor.)"
+        }
         if nodes.count < 5, marks == nil { text += "\n(This app exposes little text. A screenshot may help.)" }
         return text
+    }
+
+    private func hasPage(_ window: AXUIElement) -> Bool {
+        var level = [window]
+        for _ in 0..<25 where !level.isEmpty {
+            if level.contains(where: { $0.role == "AXWebArea" }) { return true }
+            level = level.prefix(60).flatMap { ($0.get(kAXChildrenAttribute) as [AXUIElement]?) ?? [] }
+        }
+        return false
     }
 
     static func marked(_ frame: CGRect?, by marks: [CGRect]) -> Bool {
