@@ -45,6 +45,7 @@ final class Actions {
     private var clicked: AXUIElement?  // the last element clicked by id
     private var describedAway = false  // whether the approval check knew that newlines would be typed as keys
     private var focusChanges = 0  // tells two elements with the same name apart
+    private var visitedFrom: NSRunningApplication?  // where the user was before we came to the front; main thread only
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
     var passThrough: (Bool) -> Void = { _ in }
@@ -352,8 +353,8 @@ final class Actions {
         return Self.frontmost() != target.processIdentifier
     }
 
-    private static let needsFront = Failure("This only works with the app in front, and the user is in another app. Use an element id or plain keys instead. "
-        + "If that is not possible, do the rest and tell the user what is left.")
+    private static let needsFront = Failure("This only works with the app in front, and the user is in another app. "
+        + "Call open_app with front=true for a short visit, then look and go on; the user gets their app back when you are done.")
 
     private func requireFocusAway(secureAllowed: Bool) throws {
         guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
@@ -754,12 +755,34 @@ final class Actions {
     }
 
     /// The only way the target changes.
+    /// Coming to the front while the user is in another app: never to another desktop, and never while they type or click.
+    private func prepareVisit(_ bundle: String, _ task: Int) throws {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let here = Set(windows.filter { $0[kCGWindowLayer as String] as? Int == 0 }.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: bundle).contains(where: { here.contains($0.processIdentifier) }) else {
+            throw Failure("It has no window on the desktop the user is on, so it stays in the background. Tell them to put its window on this desktop.")
+        }
+        for _ in 0..<100 where !safety.quiet {
+            try check(task)
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        guard safety.quiet else { throw Failure("The user is typing in another app all the time. Tell them what is left.") }
+        DispatchQueue.main.sync { if visitedFrom == nil { visitedFrom = NSWorkspace.shared.frontmostApplication } }
+    }
+
+    /// On the main thread, when the task is over. Not if the user has gone somewhere else by themselves.
+    func returnToUser() {
+        guard let app = visitedFrom else { return }
+        visitedFrom = nil
+        guard !app.isTerminated, !safety.needsLook, let url = app.bundleURL,  // needsLook: the user is working there now
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == safety.target else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
     private func open(_ wanted: String, front: Bool, _ task: Int) throws -> String {
         let app = try Self.find(wanted)
         try check(task)
-        guard !front || !isAway else {
-            throw Failure("The user is in another app, so nothing may jump in front of them. Do what is possible in the background and tell them what is left.")
-        }
+        if front, isAway { try prepareVisit(app.bundle, task) }
         // Opening an app that is already there could pull its window, or the user, to another desktop.
         if !front, let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundle).first(where: { $0.isFinishedLaunching }) {
             let element = AXUIElement.app(running.processIdentifier)

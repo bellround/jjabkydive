@@ -77,7 +77,9 @@ look again after an action. Ids listed as gone and coordinates from before the a
 
 The user may go on working in another app meanwhile. Then everything happens in the background, which is fine: go on until it is done. \
 Pictures and coordinates cannot be clicked there; use element ids, keys and shortcuts such as cmd+t. open_app also works in the background, so the user keeps \
-the app they are in. Pass front=true only when the user asks to see it.
+the app they are in. Pass front=true when \
+the user asks to see it, or when the background refused something the task needs: then finish it quickly there, with as few calls as \
+possible. The user gets their app back afterwards. Do not ask them to bring a window to the front before you have tried this.
 
 This app itself (its settings, model, approval mode, shortcut, open at login, record of past work) is not on the screen for you. Use the \
 `jjabkydive` tool for it, only when the user's own message asks, and never tell the user to click the menu bar icon instead. When they \
@@ -525,7 +527,8 @@ class Agent:
                      "scroll": f"{app}에서 스크롤 중", "open_app": f"{app} 여는 중"}[name])
         try:
             answer = await self.call(name, args)
-        except Refused:
+        except Refused as e:
+            self.record("why", str(e))  # not shown in the record window; for finding out what to improve
             self.record("failed", summary(name, args, info, done=False) + " (끝까지 못 함)")  # some of the keys may have gone through
             raise
         self.record("did", summary(name, args, info))
@@ -645,7 +648,7 @@ class Agent:
                         element={**string, "description": "scroll over this element"}))(wrap(lambda a: self.act("scroll", a))),
             tool("open_app", "Open an app and make it the target, in the background unless front is true.",
                  schema(["app"], app={**string, "description": "name or bundle id"},
-                        front={**boolean, "description": "bring it in front of what the user is doing"}))(wrap(lambda a: self.act("open_app", a))),
+                        front={**boolean, "description": "bring it in front for a short visit; the user's app comes back when the task is over"}))(wrap(lambda a: self.act("open_app", a))),
             tool("jjabkydive", "This app itself, the one the user is talking to: open the record of past work (history) or its settings menu "
                  "(menu), put the bar back in its place, or change a setting. A new model or approval mode counts from the next message.",
                  schema(["do"], do={"type": "string", "enum": list(OWN)}))(wrap(self.own)),

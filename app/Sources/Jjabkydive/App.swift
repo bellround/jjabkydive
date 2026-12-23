@@ -236,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func finish() {
         actions.safety.block()
         busy = false
+        actions.returnToUser()
         menuWanted = false
         approval = nil
         answering = false
