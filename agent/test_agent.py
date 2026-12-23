@@ -304,6 +304,13 @@ async def test_search_follows_the_approval_mode():
     assert not allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None))
 
 
+async def test_front_is_named():
+    s = Swift("every", [YES, YES])
+    await s.agent.act("open_app", {"app": "Notion", "front": True})
+    await s.agent.act("open_app", {"app": "Notion"})
+    assert "앞으로 꺼내기" in s.questions[0] and "앞으로" not in s.questions[1]
+
+
 async def test_own_settings():
     s = Swift("never")
     await s.agent.own({"do": "model:opus"})

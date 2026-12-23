@@ -240,7 +240,7 @@ def describe(name: str, args: dict, info: dict) -> str:
     app = clean(info["app"]["name"])
     element = info.get("element") or {}
     if name == "open_app":
-        return f"{app} 앱 열기"
+        return f"{app} 앱 " + ("앞으로 꺼내기" if args.get("front") else "열기")
     if name == "click":
         verb = "두 번 클릭하기" if args.get("double") else "누르기"
         if not element:

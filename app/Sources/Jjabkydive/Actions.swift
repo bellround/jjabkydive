@@ -45,7 +45,7 @@ final class Actions {
     private var clicked: AXUIElement?  // the last element clicked by id
     private var describedAway = false  // whether the approval check knew that newlines would be typed as keys
     private var focusChanges = 0  // tells two elements with the same name apart
-    private var visitedFrom: NSRunningApplication?  // where the user was before we came to the front; main thread only
+    private var visit: (from: NSRunningApplication, task: Int)?  // where the user was before we came to the front; main thread only
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
     var passThrough: (Bool) -> Void = { _ in }
@@ -754,31 +754,38 @@ final class Actions {
         screen.target = app
     }
 
-    /// The only way the target changes.
     /// Coming to the front while the user is in another app: never to another desktop, and never while they type or click.
     private func prepareVisit(_ bundle: String, _ task: Int) throws {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let here = Set(windows.filter { $0[kCGWindowLayer as String] as? Int == 0 }.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
-        guard NSRunningApplication.runningApplications(withBundleIdentifier: bundle).contains(where: { here.contains($0.processIdentifier) }) else {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first(where: { here.contains($0.processIdentifier) }) else {
             throw Failure("It has no window on the desktop the user is on, so it stays in the background. Tell them to put its window on this desktop.")
         }
-        for _ in 0..<100 where !safety.quiet {
+        for _ in 0..<100 {
             try check(task)
+            // All in one go on the main thread, where the user's input is seen, and right before the app comes forward.
+            let ready = DispatchQueue.main.sync { () -> Bool in
+                guard safety.quiet, !chatHasDraft(), !IsSecureEventInputEnabled(), !safety.menuOpen,
+                      let from = NSWorkspace.shared.frontmostApplication,
+                      safety.retarget(app.processIdentifier, task) else { return false }  // from now on, what the user does there counts as stepping in
+                if visit?.task != task { visit = (from, task) }
+                return true
+            }
+            if ready { return }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        guard safety.quiet else { throw Failure("The user is typing in another app all the time. Tell them what is left.") }
-        DispatchQueue.main.sync { if visitedFrom == nil { visitedFrom = NSWorkspace.shared.frontmostApplication } }
+        throw Failure("The user is typing all the time, or a password is being entered. Tell them what is left.")
     }
 
     /// On the main thread, when the task is over. Not if the user has gone somewhere else by themselves.
-    func returnToUser() {
-        guard let app = visitedFrom else { return }
-        visitedFrom = nil
-        guard !app.isTerminated, !safety.needsLook, let url = app.bundleURL,  // needsLook: the user is working there now
+    func returnToUser(_ task: Int) {
+        defer { visit = nil }
+        guard let visit, visit.task == task, case let app = visit.from, !app.isTerminated, !safety.needsLook, let url = app.bundleURL,  // needsLook: the user is working there now
               NSWorkspace.shared.frontmostApplication?.processIdentifier == safety.target else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 
+    /// The only way the target changes.
     private func open(_ wanted: String, front: Bool, _ task: Int) throws -> String {
         let app = try Self.find(wanted)
         try check(task)
@@ -807,6 +814,7 @@ final class Actions {
                 return "\(app.name) is now the target."
             }
         }
+        if let old = screen.target { _ = safety.retarget(old.processIdentifier, task) }
         throw Failure("\(app.name) did not open. The target did not change.")
     }
 }
