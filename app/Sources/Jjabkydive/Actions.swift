@@ -220,7 +220,7 @@ final class Actions {
             guard let shot = try? screen.screenshotAgain() else { return ["text": note + " The picture could not be taken; call screenshot."] }
             return ["text": note + "\n" + shot.text, "image": shot.jpeg]
         default:
-            guard let seen = then == "quick" && tool != "type_text" ? settled() : try? screen.look() else { return ["text": note + " The screen could not be read; call look."] }
+            guard let seen = then == "quick" ? settled() : try? screen.look() else { return ["text": note + " The screen could not be read; call look."] }
             return ["text": note, "screen": seen]
         }
     }
@@ -481,6 +481,7 @@ final class Actions {
         clicked = nil
         if let id = args["element"] as? String {
             let node = try screen.versions.element(id)
+            if !Screen.editable.contains(node.role) { try screen.confirm(id) }
             guard node.element.role == node.role, node.element.label == node.label else { throw Versions<Node>.stale }
             clicked = node.element
             var names: CFArray?
@@ -611,19 +612,23 @@ final class Actions {
         defer { Self.queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.returnClipboard() } }
         try key(kVK_ANSI_V, .maskCommand, task)
 
-        // Text that has arrived in the field proves that the clipboard has been read.
-        let start = String(text.prefix(20).prefix { !$0.isNewline })
-        guard let field, let before, !start.isEmpty else { return }
+        // One more copy of the whole text in the field proves that the clipboard has been read. Anything less might be
+        // something else changing there, and giving the clipboard back too early would paste what the user had copied.
+        let bundle = (screen.target?.bundleIdentifier ?? "").lowercased()
+        guard let field, let before, !text.isEmpty, !Self.terminals.contains(where: { bundle.hasPrefix($0) }) else { return }
+        let copies = Self.count(text, in: before)
         for _ in 0..<15 {
             Thread.sleep(forTimeInterval: 0.01)
             guard let now: String = field.get(kAXValueAttribute) else { return }
-            if now != before, now.contains(start) {
+            if Self.count(text, in: now) > copies {
                 borrowed?.until = .distantPast
                 returnClipboard()
                 return
             }
         }
     }
+
+    static func count(_ text: String, in value: String) -> Int { value.components(separatedBy: text).count - 1 }
 
     private func key(_ code: Int, _ flags: CGEventFlags, _ task: Int) throws {
         let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)

@@ -70,6 +70,15 @@ struct Versions<Element: Hashable> {
         return ids
     }
 
+    /// Whether the last whole reading still has this element in the same place among its neighbours.
+    /// One whose name is unique needs no neighbours to be told apart.
+    func isInPlace(_ id: String, name: (Element) -> String) -> Bool {
+        guard let number = Int(id), let element = elements[number] else { return false }
+        if known.contains(where: { $0.id == number }) { return true }
+        return known.contains { $0.element == element } && known.filter { name($0.element) == name(element) }.count == 1
+    }
+    var hasWhole: Bool { !known.isEmpty }
+
     mutating func add(_ map: ShotMap) -> Int {
         lastShot += 1
         shots[lastShot] = map
@@ -307,7 +316,7 @@ final class Screen {
             visit(menu, 0, false)
         }
 
-        let ids = versions.add(nodes, whole: marks == nil) { "\($0.role) \($0.label)" }
+        let ids = versions.add(nodes, whole: marks == nil, name: Self.name)
         var text = "app: \(target.localizedName ?? "?")\nwindow: \(Self.short(window.label, 200))\n"
         text += zip(ids, lines).map { "\($0) \($1)" }.joined(separator: "\n")
         if cut { text += "\n(cut: more on screen than fits; scroll or take a screenshot)" }
@@ -317,6 +326,15 @@ final class Screen {
         if nodes.count < 5, marks == nil { text += "\n(This app exposes little text. A screenshot may help.)" }
         if marks == nil { lastText = text }
         return text
+    }
+
+    private static func name(_ node: Node) -> String { "\(node.role) \(node.label)" }
+
+    /// Reads again right before a click: the row a button belongs to may have become another one since.
+    func confirm(_ id: String) throws {
+        guard versions.hasWhole else { return }  // only what the user circled was read; there is nothing to compare with
+        _ = try look()
+        guard versions.isInPlace(id, name: Self.name) else { throw Versions<Node>.stale }
     }
 
     var targetIsWeb: Bool { target.map { web.contains($0.processIdentifier) } ?? false }

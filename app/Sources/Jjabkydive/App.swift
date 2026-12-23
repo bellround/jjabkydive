@@ -463,6 +463,13 @@ func selfCheck() {
     let first = rows.add(["mail1", "a", "b", "c", "d", "delete#1", "mail2", "e", "f", "g", "h", "delete#2"], name: kind)
     let second = rows.add(["mail1", "a", "b", "c", "d", "delete#1", "mail3", "e", "f", "g", "h", "delete#2"], name: kind)
     expect(first[11] != second[11] && first[1] == second[1], "a repeated button gets a new id when its row becomes another item")
+    let word = { (e: String) in String(e.prefix(1)) }
+    var list = Versions<String>()
+    let old = list.add(["d1", "a", "b", "c", "d2", "e", "f", "g", "u"], name: word)
+    _ = list.add(["d1", "a", "b", "c", "d2", "x", "f", "g", "u"], name: word)
+    expect(list.isInPlace("\(old[0])", name: word) && !list.isInPlace("\(old[4])", name: word) && list.isInPlace("\(old[8])", name: word)
+        && !list.isInPlace("\(old[5])", name: word), "before a click, a repeated button must still be in the same row")
+    expect(Actions.count("가나", in: "가나 다 가나") == 2 && Actions.count("가나", in: "가") == 0, "copies of a pasted text")
     versions.forget()
     expect(Set(versions.add(["g", "h"]) { $0 }).isDisjoint(with: ids + after) && fails { _ = try versions.element("\(ids[6])") }, "after the user stepped in no old id returns")
 
