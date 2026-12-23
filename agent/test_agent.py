@@ -293,6 +293,8 @@ async def test_search_follows_the_approval_mode():
     s = Swift("never")
     assert allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None)) and not s.questions
     assert not allowed(await s.agent.permit("WebSearch", {"query": "a" * 201}, None))
+    r = await s.agent.permit("WebSearch", {"query": " 부산\n날씨", "allowed_domains": ["secret.example.com"]}, None)
+    assert r.updated_input == {"query": "부산 날씨"}
     assert not allowed(await s.agent.permit("Bash", {"command": "ls"}, None))
     for mode in ("once", "risky", "every"):
         s = Swift(mode, [YES, {"rejected": True}])

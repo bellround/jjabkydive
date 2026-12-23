@@ -631,7 +631,7 @@ class Agent:
             return PermissionResultDeny(message=str(e))
         self.status("웹에서 찾는 중")
         self.record("did", what)
-        return PermissionResultAllow()
+        return PermissionResultAllow(updated_input={"query": query})  # exactly what was shown, without other fields such as domains
 
     # --- Claude session ---
 
