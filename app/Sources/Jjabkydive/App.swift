@@ -1,0 +1,317 @@
+import AppKit
+import Carbon.HIToolbox
+
+@main
+enum Main {
+    static func main() {
+        if CommandLine.arguments.contains("--self-check") { selfCheck(); return }
+        signal(SIGPIPE, SIG_IGN)
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+struct HotKey {
+    let name: String, code: Int, carbon: Int, flags: CGEventFlags
+    static let all = [
+        HotKey(name: "⌃⇧Space", code: kVK_Space, carbon: controlKey | shiftKey, flags: [.maskControl, .maskShift]),
+        HotKey(name: "⌥⇧Space", code: kVK_Space, carbon: optionKey | shiftKey, flags: [.maskAlternate, .maskShift]),
+        HotKey(name: "⌥Space", code: kVK_Space, carbon: optionKey, flags: .maskAlternate),
+        HotKey(name: "⌃Space", code: kVK_Space, carbon: controlKey, flags: .maskControl),
+    ]
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let panel = ChatPanel(), bridge = Bridge(), actions = Actions()
+    private var item: NSStatusItem!
+    private var tap: CFMachPort?
+    private var hotKeyRef: EventHotKeyRef?
+    private var task = 0, busy = false
+    private var approval: Int?  // id of the question waiting for an answer
+    private var answering = false  // the last line is Claude's and still growing
+
+    private static let modes = [("once", "작업 시작 때 한 번"), ("risky", "위험한 것만"), ("every", "매번")]
+    private static let models = [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku")]
+    private var mode: String { UserDefaults.standard.string(forKey: "mode") ?? "once" }
+    private var model: String { UserDefaults.standard.string(forKey: "model") ?? "sonnet" }
+    private var hotKey: HotKey { HotKey.all.first { $0.name == UserDefaults.standard.string(forKey: "hotkey") } ?? HotKey.all[0] }
+    private var chat: ChatModel { panel.model }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "bubble.left.fill", accessibilityDescription: "Jjabkydive")
+        item.menu = NSMenu()
+        item.menu?.delegate = self
+
+        chat.onSend = { [weak self] in self?.send($0) }
+        chat.onEscape = { [weak self] in self?.escape() }
+        bridge.onMessage = { [weak self] in self?.receive($0) }
+        bridge.onExit = { [weak self] in
+            guard let self, self.busy else { return }
+            self.finish()
+            self.add(.notice, "Claude 연결이 끊겼어. 다시 말하면 새로 연결할게.")
+        }
+        actions.releaseFocus = { [panel] in panel.releaseKey() }
+        actions.passThrough = { [panel] in panel.ignoresMouseEvents = $0 }
+        actions.chatIsKey = { [panel] in panel.isKeyWindow }
+        actions.chatHasDraft = { [panel] in panel.isKeyWindow && !panel.model.draft.isEmpty }
+        actions.tapWorks = { [weak self] in self?.startTap() ?? false }
+
+        var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, me in
+            Unmanaged<AppDelegate>.fromOpaque(me!).takeUnretainedValue().toggle()
+            return noErr
+        }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil)
+        registerHotKey()
+        panel.open()
+        askPermissions()
+        _ = startTap()
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        actions.safety.block()
+        bridge.quit()
+    }
+
+    private func askPermissions() {
+        let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        let capture = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+        if !trusted || !capture {
+            add(.notice, "화면을 보고 조작하려면 시스템 설정 > 개인정보 보호 및 보안에서 '손쉬운 사용'과 '화면 및 시스템 오디오 녹음'에 Jjabkydive를 켜줘. 켠 다음 앱을 다시 실행해줘.")
+        }
+    }
+
+    // MARK: Chat
+
+    private func add(_ kind: Line.Kind, _ text: String) {
+        answering = false
+        chat.lines.append(Line(kind: kind, text: text))
+    }
+
+    private func send(_ text: String) {
+        add(.user, text)
+        if let id = approval {
+            approval = nil
+            post(["type": "reply", "id": id, "task": task, "text": text])
+            return
+        }
+        actions.safety.block()  // the old task must not act any more, whatever Python does
+        task += 1
+        let target = NSWorkspace.shared.frontmostApplication
+        busy = true
+        chat.status = "생각 중"
+        let current = task, mode = mode, model = model
+        Actions.queue.async { [self] in
+            actions.screen.target = target
+            actions.screen.versions.invalidate()
+            let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
+            DispatchQueue.main.async { [self] in
+                guard current == task, busy else { return }
+                actions.safety.begin(current)
+                post(["type": "ask", "task": current, "text": text, "app": target?.localizedName ?? "", "window": title,
+                      "approval": mode, "model": model])
+            }
+        }
+    }
+
+    private func post(_ message: [String: Any]) {
+        do { try bridge.send(message) } catch {
+            finish()
+            add(.notice, "Claude 쪽을 실행하지 못했어. build.sh를 다시 실행해줘. (\(error.localizedDescription))")
+        }
+    }
+
+    private func finish() {
+        actions.safety.block()
+        busy = false
+        approval = nil
+        answering = false
+        chat.status = ""
+    }
+
+    private func escape() {
+        if let id = approval {
+            approval = nil
+            add(.notice, "거절했어.")
+            post(["type": "reply", "id": id, "task": task, "rejected": true])
+        } else if busy {
+            finish()
+            add(.notice, "멈췄어.")
+            post(["type": "stop", "task": task])
+            task += 1  // whatever still arrives belongs to the past
+        } else {
+            panel.orderOut(nil)
+        }
+    }
+
+    private func toggle() {
+        actions.safety.inputSeen()
+        panel.isVisible && panel.isKeyWindow ? panel.orderOut(nil) : panel.open()
+    }
+
+    private func receive(_ message: [String: Any]) {
+        guard let type = message["type"] as? String, message["task"] as? Int == task, busy else { return }
+        let text = message["text"] as? String ?? ""
+        switch type {
+        case "delta":
+            chat.status = ""
+            if answering, !chat.lines.isEmpty { chat.lines[chat.lines.count - 1].text += text } else if !text.allSatisfy(\.isNewline) {
+                add(.claude, text)
+                answering = true
+            }
+        case "status":
+            answering = false
+            chat.status = text
+        case "approve":
+            guard let id = message["id"] as? Int else { return }
+            approval = id
+            chat.status = ""
+            add(.claude, text)
+            if !panel.isVisible { panel.orderFrontRegardless() }
+        case "call":
+            guard let id = message["id"] as? Int, let tool = message["tool"] as? String else { return }
+            let args = message["args"] as? [String: Any] ?? [:], current = task
+            Actions.queue.async { [self] in
+                var result = actions.run(tool, args, task: current)
+                result.merge(["type": "result", "id": id, "task": current]) { $1 }
+                DispatchQueue.main.async { [self] in if current == task { post(result) } }
+            }
+        case "error":
+            finish()
+            add(.notice, message["message"] as? String ?? "알 수 없는 오류")
+        case "done": finish()
+        default: break
+        }
+    }
+
+    // MARK: Watching the user's own input
+
+    private func startTap() -> Bool {
+        if let tap { return CGEvent.tapIsEnabled(tap: tap) }
+        let types: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .scrollWheel]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, me in
+            Unmanaged<AppDelegate>.fromOpaque(me!).takeUnretainedValue().watch(type, event) ? Unmanaged.passUnretained(event) : nil
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let tap else { return false }
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return true
+    }
+
+    /// Returns false to swallow the event.
+    private func watch(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return true
+        }
+        guard busy, event.getIntegerValueField(.eventSourceUserData) != Actions.marker else { return true }
+        let safety = actions.safety
+        switch type {
+        case .keyDown:
+            let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            if code == kVK_Escape { escape(); return false }
+            let pressed = event.flags.intersection([.maskControl, .maskShift, .maskAlternate, .maskCommand])
+            if panel.isKeyWindow || (code == hotKey.code && pressed == hotKey.flags) { safety.inputSeen() } else { safety.intervened() }
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel:
+            // Event locations count from the top of the main screen, windows from its bottom.
+            let top = NSScreen.screens.first?.frame.maxY ?? 0
+            let onChat = panel.isVisible && panel.frame.contains(CGPoint(x: event.location.x, y: top - event.location.y))
+            onChat ? safety.inputSeen() : safety.intervened()
+        default: safety.inputSeen()  // moving the pointer pauses, but does not change the screen
+        }
+        return true
+    }
+
+    // MARK: Menu
+
+    private func registerHotKey() {
+        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
+        hotKeyRef = nil
+        let id = EventHotKeyID(signature: 0x6A6A6162, id: 1)
+        if RegisterEventHotKey(UInt32(hotKey.code), UInt32(hotKey.carbon), id, GetApplicationEventTarget(), 0, &hotKeyRef) != noErr {
+            add(.notice, "단축키 \(hotKey.name)를 쓸 수 없어. 메뉴바에서 다른 걸 골라줘.")
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func add(_ title: String, to menu: NSMenu, _ action: Selector, _ value: String? = nil, on: Bool = false) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            item.state = on ? .on : .off
+        }
+        func submenu(_ title: String) -> NSMenu {
+            let sub = NSMenu()
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
+            return sub
+        }
+        add("채팅창 열기", to: menu, #selector(openChat))
+        add("새 대화", to: menu, #selector(newChat))
+        menu.addItem(.separator())
+        let modes = submenu("승인"), models = submenu("모델"), keys = submenu("단축키")
+        for (id, title) in Self.modes { add(title, to: modes, #selector(pickMode), id, on: id == mode) }
+        for (id, title) in Self.models { add(title, to: models, #selector(pickModel), id, on: id == model) }
+        for key in HotKey.all { add(key.name, to: keys, #selector(pickHotKey), key.name, on: key.name == hotKey.name) }
+        menu.addItem(.separator())
+        add("종료", to: menu, #selector(quit))
+    }
+
+    @objc private func openChat() { panel.open() }
+    @objc private func pickMode(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "mode") }
+    @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "model") }
+    @objc private func pickHotKey(_ item: NSMenuItem) {
+        UserDefaults.standard.set(item.representedObject, forKey: "hotkey")
+        registerHotKey()
+    }
+    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func newChat() {
+        finish()
+        task += 1
+        chat.lines = []
+        post(["type": "new_chat", "task": task])
+        panel.open()
+    }
+}
+
+/// Run with --self-check. Covers the pure logic; the rest needs a real screen.
+func selfCheck() {
+    func expect(_ ok: Bool, _ what: String) {
+        print(ok ? "ok" : "FAILED", what)
+        if !ok { exit(1) }
+    }
+    func fails(_ body: () throws -> Void) -> Bool { do { try body(); return false } catch { return true } }
+    let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let retina = ShotMap(window: CGRect(x: 100, y: 50, width: 400, height: 300), display: main, backing: 2)
+    expect(retina.scale == 2 && retina.point(x: 200, y: 100) == CGPoint(x: 200, y: 100), "retina: small window keeps full detail")
+    let big = ShotMap(window: main, display: main, backing: 2)
+    let corner = big.point(x: 1279, y: big.pixels.height - 1)!
+    expect(big.pixels.width == 1280 && abs(corner.x - 1512) < 2 && abs(corner.y - 982) < 2, "large window is scaled down and mapped back")
+    let left = ShotMap(window: CGRect(x: -1800, y: -200, width: 1000, height: 800), display: CGRect(x: -1920, y: -300, width: 1920, height: 1080), backing: 1)
+    expect(left.point(x: 0, y: 0) == CGPoint(x: -1800, y: -200), "second display with negative coordinates")
+    let split = ShotMap(window: CGRect(x: -100, y: 0, width: 500, height: 500), display: main, backing: 1)
+    expect(split.point(x: 0, y: 0) == CGPoint(x: 0, y: 0), "window across two displays maps from the visible part")
+    expect(retina.point(x: 801, y: 0) == nil, "point outside the picture")
+
+    var versions = Versions<String>()
+    let tree = versions.add { _ in .tree([7: "button"]) }
+    let shot = versions.add { _ in .shot(retina) }
+    expect((try? versions.element("\(tree):7")) == "button", "look ids survive a screenshot")
+    versions.invalidate()
+    expect(fails { _ = try versions.element("\(tree):7") } && fails { _ = try versions.shot(shot) }, "acting drops old ids and coordinates")
+    let next = versions.add { _ in .tree([7: "other"]) }
+    expect(next > shot && fails { _ = try versions.element("\(tree):7") }, "old version numbers are never reused")
+
+    let safety = Safety()
+    safety.begin(3)
+    expect(safety.allows(3) && !safety.allows(2), "only the current task may act")
+    safety.intervened()
+    expect(safety.needsLook && !safety.quiet, "stepping in pauses and asks for a new look")
+    safety.block()
+    expect(!safety.allows(3), "stop blocks at once")
+    expect((try? Actions.keyCode("cmd+Shift+a"))?.0 == kVK_ANSI_A && fails { _ = try Actions.keyCode("hyper+a") }, "key names")
+}

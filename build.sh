@@ -1,0 +1,37 @@
+#!/bin/bash
+# Builds build/Jjabkydive.app and the Python environment it uses.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+support="$HOME/Library/Application Support/jjabkydive"
+app=build/Jjabkydive.app
+mkdir -p "$support"
+
+UV_PROJECT_ENVIRONMENT="$support/venv" uv sync --project agent --frozen --quiet
+swift build --package-path app -c release
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp app/.build/release/Jjabkydive "$app/Contents/MacOS/"
+cp agent/agent.py "$app/Contents/Resources/"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>local.jjabkydive</string>
+  <key>CFBundleName</key><string>Jjabkydive</string>
+  <key>CFBundleExecutable</key><string>Jjabkydive</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+
+# A real certificate keeps the macOS permissions across rebuilds; an ad-hoc signature (-) loses them.
+identity=$(security find-identity -v -p codesigning | awk 'NR==1 && $2 ~ /^[0-9A-F]{40}$/ {print $2}')
+codesign --force --sign "${identity:--}" "$app"
+
+"$app/Contents/MacOS/Jjabkydive" --self-check
+echo "built $app"

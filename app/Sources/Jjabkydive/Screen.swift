@@ -1,0 +1,274 @@
+import AppKit
+import ApplicationServices
+import ScreenCaptureKit
+
+struct Failure: Error { let text: String; init(_ text: String) { self.text = text } }
+
+/// Converts pixels of a scaled screenshot to global screen points (top-left origin).
+struct ShotMap: Equatable {
+    let window: CGRect  // window frame when the picture was taken
+    let region: CGRect  // part of the screen in the picture
+    let scale: CGFloat  // picture pixels per screen point
+
+    init(window: CGRect, display: CGRect, backing: CGFloat, longest: CGFloat = 1280) {
+        self.window = window
+        region = window.intersection(display)
+        scale = min(backing, longest / max(region.width, region.height, 1))
+    }
+
+    var pixels: CGSize { CGSize(width: (region.width * scale).rounded(), height: (region.height * scale).rounded()) }
+
+    func point(x: CGFloat, y: CGFloat) -> CGPoint? {
+        guard x >= 0, y >= 0, x < pixels.width, y < pixels.height else { return nil }
+        return CGPoint(x: region.minX + x / scale, y: region.minY + y / scale)
+    }
+}
+
+/// Screen versions. Reading adds one; acting, changing target or the user stepping in drops them all.
+struct Versions<Element> {
+    enum Snapshot { case tree([Int: Element]), shot(ShotMap) }
+    private var live: [Int: Snapshot] = [:]
+    private var last = 0
+    static var stale: Failure { Failure("That screen version is out of date. Call look again and use the new ids.") }
+
+    mutating func add(_ make: (Int) -> Snapshot) -> Int {
+        last += 1
+        live[last] = make(last)
+        return last
+    }
+
+    mutating func invalidate() { live.removeAll() }
+
+    func element(_ id: String) throws -> Element {
+        let parts = id.split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 2 else { throw Failure("Element ids look like 12:7.") }
+        guard case .tree(let elements)? = live[parts[0]] else { throw Self.stale }
+        guard let element = elements[parts[1]] else { throw Failure("No element \(id).") }
+        return element
+    }
+
+    func shot(_ version: Int) throws -> ShotMap {
+        guard case .shot(let map)? = live[version] else { throw Self.stale }
+        return map
+    }
+}
+
+// MARK: - Accessibility
+
+struct Node { let element: AXUIElement, role: String, label: String }
+
+extension AXUIElement {
+    static func app(_ pid: pid_t) -> AXUIElement {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 2)
+        return app
+    }
+
+    func get<T>(_ name: String) -> T? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success else { return nil }
+        return value as? T
+    }
+
+    func child(_ name: String) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(self, name as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    var pid: pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(self, &pid) == .success ? pid : nil
+    }
+
+    var role: String { self.get(kAXRoleAttribute) ?? "" }
+    var isSecure: Bool { self.get(kAXSubroleAttribute) == kAXSecureTextFieldSubrole }
+
+    var frame: CGRect? {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(
+            self, [kAXPositionAttribute, kAXSizeAttribute] as CFArray, [], &values) == .success,
+            let list = values as? [AnyObject], list.count == 2 else { return nil }
+        return Self.rect(list[0], list[1])
+    }
+
+    static func rect(_ position: AnyObject, _ size: AnyObject) -> CGRect? {
+        guard CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero, extent = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
+        return CGRect(origin: origin, size: extent)
+    }
+
+    /// The name a person would use. Falls back to the text inside, as web buttons often have no title.
+    var label: String {
+        let role = self.role
+        if role == kAXStaticTextRole { return (get(kAXValueAttribute) as String?) ?? "" }
+        for name in [kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", kAXHelpAttribute] {
+            if let text: String = get(name), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
+        }
+        return Screen.named.contains(role) ? innerText(depth: 4) : ""
+    }
+
+    private func innerText(depth: Int) -> String {
+        guard depth > 0, let children: [AXUIElement] = get(kAXChildrenAttribute) else { return "" }
+        return children.prefix(12).map { child in
+            switch child.role {
+            case kAXStaticTextRole: return (child.get(kAXValueAttribute) as String?) ?? ""
+            case kAXImageRole: return (child.get(kAXDescriptionAttribute) as String?) ?? ""
+            default: return child.innerText(depth: depth - 1)
+            }
+        }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+}
+
+/// Reads the target app. Use only from `Actions.queue`.
+final class Screen {
+    static let named: Set<String> = ["AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXCheckBox", "AXRadioButton",
+                                     "AXPopUpButton", "AXCell", "AXRow", "AXTab", "AXMenuBarItem", "AXDisclosureTriangle"]
+    static let editable: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+    private static let other: Set<String> = ["AXSlider", "AXIncrementor", "AXHeading", "AXImage", "AXStaticText", "AXSwitch"]
+    private static let chromium = ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser",
+                                   "org.chromium", "com.vivaldi", "com.operasoftware", "com.naver.Whale", "aside"]
+
+    var target: NSRunningApplication?
+    var versions = Versions<Node>()
+    private var awake: Set<pid_t> = []
+
+    func requireTarget() throws -> NSRunningApplication {
+        guard AXIsProcessTrusted() else {
+            throw Failure("Accessibility permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Jjabkydive를 켜줘.")
+        }
+        guard let target, !target.isTerminated else { throw Failure("The target app is not running.") }
+        return target
+    }
+
+    func window() throws -> AXUIElement {
+        let app = AXUIElement.app(try requireTarget().processIdentifier)
+        if let window = app.child(kAXFocusedWindowAttribute) ?? app.child(kAXMainWindowAttribute) { return window }
+        if let window = (app.get(kAXWindowsAttribute) as [AXUIElement]?)?.first { return window }
+        throw Failure("The target app has no open window.")
+    }
+
+    /// Chromium and Electron build their accessibility tree only when asked.
+    private func wake(_ target: NSRunningApplication) {
+        guard awake.insert(target.processIdentifier).inserted else { return }
+        let app = AXUIElement.app(target.processIdentifier)
+        let isElectron = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
+        let id = (target.bundleIdentifier ?? "").lowercased()
+        let isChromium = Self.chromium.contains { id.contains($0.lowercased()) }
+        if isChromium { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+        if isElectron || isChromium { Thread.sleep(forTimeInterval: 1) }
+    }
+
+    func look() throws -> String {
+        let target = try requireTarget()
+        wake(target)
+        let window = try self.window()
+        let bounds = window.frame ?? .infinite
+        var nodes: [Int: Node] = [:], lines: [String] = [], size = 0, visited = 0, cut = false
+        let deadline = Date().addingTimeInterval(4)
+        let attributes = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
+                          kAXFocusedAttribute, kAXEnabledAttribute] as CFArray
+
+        func visit(_ element: AXUIElement, _ depth: Int, _ insideNamed: Bool) {
+            // ponytail: fixed budget; very long pages are cut and Claude is told to scroll
+            if visited > 5000 || size > 24_000 || Date() > deadline { cut = true; return }
+            guard depth < 80 else { return }
+            visited += 1
+            var raw: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &raw) == .success,
+                  let values = raw as? [AnyObject], values.count == 6 else { return }
+            let role = values[0] as? String ?? ""
+            let frame = AXUIElement.rect(values[1], values[2])
+            if let frame, frame.width > 1, frame.height > 1, !frame.intersects(bounds) { return }
+
+            var named = insideNamed
+            let isText = role == kAXStaticTextRole
+            if Self.named.contains(role) || Self.editable.contains(role) || Self.other.contains(role), !(insideNamed && isText) {
+                let label = element.label
+                var line = role.dropFirst(2).lowercased()
+                if !label.isEmpty { line += " \"\(Self.short(label, isText ? 600 : 160))\"" }
+                if Self.editable.contains(role) {
+                    if element.isSecure { line += " (password, hidden)" }
+                    else if let text: String = element.get(kAXValueAttribute), !text.isEmpty { line += " value=\"\(Self.short(text, 3000))\"" }
+                } else if let state: NSNumber = element.get(kAXValueAttribute), ["AXCheckBox", "AXRadioButton", "AXSwitch", "AXSlider"].contains(role) {
+                    line += " value=\(state)"
+                }
+                if values[4] as? Bool == true { line += " focused" }
+                if values[5] as? Bool == false { line += " disabled" }
+                let silent = label.isEmpty && ["AXImage", "AXStaticText", "AXHeading", "AXCell", "AXRow"].contains(role)
+                if !silent {
+                    let id = nodes.count + 1
+                    nodes[id] = Node(element: element, role: role, label: label)
+                    lines.append("\u{1}\(id) \(line)")
+                    size += line.count + 8
+                    if !["AXCell", "AXRow"].contains(role) { named = true }
+                }
+            }
+            if Self.editable.contains(role) { return }
+            for child in values[3] as? [AXUIElement] ?? [] { visit(child, depth + 1, named) }
+        }
+        visit(window, 0, false)
+        // Open menus are not inside the window.
+        for menu in (AXUIElement.app(target.processIdentifier).get(kAXChildrenAttribute) as [AXUIElement]? ?? []) where menu.role == kAXMenuRole {
+            visit(menu, 0, false)
+        }
+
+        let version = versions.add { _ in .tree(nodes) }
+        var text = "app: \(target.localizedName ?? "?")\nwindow: \(Self.short(window.label, 200))\nscreen version: \(version)\n"
+        text += lines.map { $0.replacingOccurrences(of: "\u{1}", with: "\(version):") }.joined(separator: "\n")
+        if cut { text += "\n(cut: more on screen than fits; scroll or take a screenshot)" }
+        if nodes.count < 5 { text += "\n(This app exposes little text. A screenshot may help.)" }
+        return text
+    }
+
+    func screenshot() throws -> (text: String, jpeg: String) {
+        let target = try requireTarget()
+        guard CGPreflightScreenCaptureAccess() else {
+            throw Failure("Screen Recording permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 Jjabkydive를 켜고 앱을 다시 실행해줘.")
+        }
+        guard let frame = try window().frame else { throw Failure("Could not find the window position.") }
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<(ShotMap, CGImage), Error> = .failure(Failure("The screenshot took too long."))
+        Task.detached {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                func area(_ display: SCDisplay) -> CGFloat { let r = display.frame.intersection(frame); return r.isNull ? 0 : r.width * r.height }
+                guard let display = content.displays.max(by: { area($0) < area($1) }), area(display) > 0,
+                      let app = content.applications.first(where: { $0.processID == target.processIdentifier })
+                else { throw Failure("The window is not visible on any screen.") }
+                // Only the target app is in the picture, so the chat window and other apps never are.
+                let filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+                let map = ShotMap(window: frame, display: display.frame, backing: CGFloat(filter.pointPixelScale))
+                let config = SCStreamConfiguration()
+                config.sourceRect = map.region.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+                config.width = Int(map.pixels.width)
+                config.height = Int(map.pixels.height)
+                config.showsCursor = false
+                result = .success((map, try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)))
+            } catch { result = .failure(error) }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 8) == .success else { throw Failure("The screenshot took too long.") }
+        let (map, image) = try result.get()
+        guard let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
+            throw Failure("Could not encode the screenshot.")
+        }
+        let version = versions.add { _ in .shot(map) }
+        return ("screenshot version: \(version), \(image.width)x\(image.height) pixels", jpeg.base64EncodedString())
+    }
+
+    /// The element that receives typing, as the whole system sees it.
+    func focused() -> AXUIElement? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 2)
+        return system.child(kAXFocusedUIElementAttribute)
+    }
+
+    static func short(_ text: String, _ limit: Int) -> String {
+        let flat = text.replacingOccurrences(of: "\n", with: "⏎").replacingOccurrences(of: "\"", with: "'")
+        return flat.count > limit ? flat.prefix(limit) + "…" : flat
+    }
+}
