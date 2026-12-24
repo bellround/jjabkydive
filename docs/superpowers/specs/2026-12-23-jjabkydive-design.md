@@ -47,6 +47,8 @@ Swift 앱 (메뉴바 상주)                         Python 에이전트 (자식
 | `app/Sources/Jjabkydive/Actions.swift` | 클릭, 입력, 키, 스크롤, 안전 검사 |
 | `app/Sources/Jjabkydive/Bridge.swift` | Python 실행, JSON 송수신 |
 | `agent/agent.py` | SDK 세션, 도구, 승인 검사 |
+| `agent/blocks.py` | 테트리스류: 판 읽기와 놓을 자리 계산 |
+| `app/Sources/Jjabkydive/Play.swift`, `windows/reflex.py` | 실시간 게임: 프레임마다 색으로 대상을 찾고 규칙대로 키 누르기 |
 | `agent/test_agent.py` | 승인 검사와 메시지 처리 테스트 |
 | `agent/pyproject.toml` | `claude-agent-sdk` 하나. uv + Python 3.13 |
 | `build.sh` | 빌드, `.app` 생성, 서명 |
@@ -56,6 +58,14 @@ Swift 앱 (메뉴바 상주)                         Python 에이전트 (자식
 | `.github/workflows/windows.yml` | GitHub의 Windows에서 위 테스트 실행 |
 
 Xcode 없이 Command Line Tools만 있어서 SwiftPM + 스크립트로 `.app`을 만든다. 맥에 이미 있는 서명 인증서를 쓴다. 임시 서명은 재빌드할 때마다 권한이 풀릴 수 있다.
+
+## 실시간 게임
+
+Claude의 왕복은 몇 초라서 일시정지 없는 게임을 직접 조작할 수 없다. 그래서 판단과 반응을 나눈다.
+
+- `play`: Claude가 대상(색, 영역)과 규칙(조건식, 키)을 보내면 앱이 매 프레임 평가해 키를 누른다. 조건식은 `agent.py`가 허용된 연산 목록으로만 바꾸며 코드로 실행하지 않는다. 규칙은 다음 규칙, 다른 조작, 작업 종료, 사용자 개입, `until`, 1분 방치 중 하나로 끝나고, 끝나면 누르고 있던 키를 뗀다.
+- `blocks`: `agent.py`가 칸마다 색을 받아 판을 읽고 El-Tetris 가중치로 자리를 고른다.
+- 둘 다 시작할 때 쓰는 키로 위험 검사를 하고, 터미널과 코드 편집기에서는 거부한다. 게임 앱이 앞에 있을 때만 키를 누른다.
 
 ## Windows
 

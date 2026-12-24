@@ -13,13 +13,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [form, browser, app]
+        part: [form, browser, game, app]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --project agent --frozen
       - if: matrix.part == 'form'
-        run: uv run --project agent --frozen agent/test_agent.py
+        run: |
+          uv run --project agent --frozen agent/test_agent.py
+          uv run --project agent --frozen agent/blocks.py
       - if: success() || failure()
         run: uv run --project agent --frozen windows/test_windows.py ${{ matrix.part }}
       - name: start.cmd, twice, since the second start must do nothing

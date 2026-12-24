@@ -13,7 +13,7 @@ swift build --package-path app -c release
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp app/.build/release/Jjabkydive "$app/Contents/MacOS/"
-cp agent/agent.py "$app/Contents/Resources/"
+cp agent/agent.py agent/blocks.py "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

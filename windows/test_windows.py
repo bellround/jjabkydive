@@ -90,6 +90,30 @@ def test_risks():
         core.WINDOWS = before
 
 
+def test_reflex():
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return print("   (no Pillow here, skipped)")
+    import reflex as R
+
+    def frame(x=None):
+        image = Image.new("RGB", (100, 50), "white")
+        if x is not None:
+            ImageDraw.Draw(image).rectangle((x, 20, x + 9, 29), fill="black")
+        return image
+
+    near = ["<", ["get", "rock", "left"], 40]
+    plan = {"things": [{"name": "rock", "color": (255, 255, 255), "other": True, "tolerance": 40, "area": [10, 0, 90, 50]}],
+            "rules": [{"when": near, "press": "space", "ms": 50, "every": 150}, {"when": near, "hold": "left", "ms": 50, "every": 150}],
+            "until": ["<", ["get", "rock", "left"], 22]}
+    r = R.Reflex(plan, (100, 50))
+    assert r.step(frame(), 0) == ([], False) and r.step(frame(60), 0.1) == ([], False)
+    assert r.seen["rock"]["n"] == 100 and r.seen["rock"]["right"] == 70
+    assert sorted(r.step(frame(30), 0.2)[0]) == [("down", "left"), ("down", "space")]
+    assert r.step(frame(28), 0.26)[0] == [("up", "space")] and r.step(frame(20), 0.4) == ([("up", "left")], True) and not r.release()
+
+
 def test_safety():
     s = H.Safety()
     s.begin(1)
@@ -137,7 +161,7 @@ class Driver:
         self.safety.begin(1)
 
     def __call__(self, tool, ok=True, **a):
-        if tool not in {"look", "screenshot", "show"}:
+        if tool not in {"look", "screenshot", "show", "colors"}:
             self.hands.run("describe", {"tool": tool, **a}, 1)
         r = self.hands.run(tool, a, 1)
         assert r["ok"] == ok, (tool, a, r)
@@ -288,6 +312,50 @@ def live_browser(d: Driver):
             subprocess.run(["taskkill", "/f", "/t", "/pid", str(process.pid)], capture_output=True)
 
 
+GAME = """<!doctype html><meta charset=utf-8><title>jj game</title><body style="margin:0;background:#fff"><canvas id=c width=600 height=200></canvas><script>
+let g=c.getContext('2d'),y=0,v=0,x=600,on=0,t=0,last=0,score=0
+onkeydown=e=>{if(e.key==' '){if(!on){on=1;x=600;y=v=t=0}else if(!y){v=690;y=.1}}}
+function f(n){let d=Math.min(.03,(n-last)/1000);last=n;if(on){t+=d;x-=300*d;if(x<-30){x=600;score++}y=Math.max(0,y+v*d);v=y?v-2300*d:0;if(x<84&&x+24>54&&y<28)on=0}
+g.fillStyle='#fff';g.fillRect(0,0,600,200);g.fillStyle='#000';g.fillRect(50,150-y,34,40);g.fillStyle='#c00';g.fillRect(x,160,24,30);document.title='jj game '+score+(on?' on':' off');requestAnimationFrame(f)}
+requestAnimationFrame(f)</script>"""
+
+
+def live_game(d: Driver):
+    """The reflexes in a real page: jump over what comes, for ten seconds, without pause."""
+    import agent as core
+    browser = next(p for v in ("ProgramFiles", "ProgramFiles(x86)") for q in (r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe")
+                   if (p := Path(os.environ.get(v, "")) / q).exists())
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        page = Path(folder) / "game.html"
+        page.write_text(GAME, "utf-8")
+        process = subprocess.Popen([str(browser), f"--user-data-dir={folder}\\profile", "--no-first-run", "--no-default-browser-check", "--window-size=700,500", str(page)])
+        try:
+            game = window("jj game")
+            time.sleep(2)
+            assert H.bring_to_front(game)
+            d.hands.set_target(H.app_of(game))
+            d("screenshot")
+            version = d.hands.versions.last_shot
+            picture = d.hands.pictures[version]
+            # The player is the only big black thing on the white page.
+            left = next(x for x in range(picture.width) if sum(max(picture.getpixel((x, y))) < 20 for y in range(120, picture.height)) > 30)
+            top = next(y for y in range(120, picture.height) if max(picture.getpixel((left + 5, y))) < 20)
+            args = core.check_play({"version": version, "seconds": 10, "start": ["space"],
+                                    "things": [{"name": "rock", "color": "#cc0000", "area": [left, top - 20, 560, 70]}],
+                                    "rules": [{"when": f"rock.left < {left + 110} and rock.left > {left}", "press": "space"}]})
+            result = d("play", **args)
+            print(result["text"], H.title(game))
+            assert "Still playing" in result["text"] and " on" in H.title(game), H.title(game)
+            assert int(H.title(game).split()[2]) >= 3
+            first = d("colors", version=version, points=[[left + 5, 125]])
+            assert len(first["colors"]) == 1
+            d("press_keys", keys=["a"], then="nothing")
+            assert d.hands.player is None
+            print("ok live: a game without pause")
+        finally:
+            subprocess.run(["taskkill", "/f", "/t", "/pid", str(process.pid)], capture_output=True)
+
+
 def live_app():
     """The whole app with a scripted Claude: send, tool, answer, menu settings, and a real Esc."""
     import app as W
@@ -388,6 +456,6 @@ if __name__ == "__main__":
         import ctypes
         sys.stdout.reconfigure(encoding="utf-8")
         ctypes.WinDLL("user32").SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        parts = {"form": lambda: live_form(Driver()), "browser": lambda: live_browser(Driver()), "app": live_app}
+        parts = {"form": lambda: live_form(Driver()), "browser": lambda: live_browser(Driver()), "game": lambda: live_game(Driver()), "app": live_app}
         for part in sys.argv[1:] or parts:
             parts[part]()

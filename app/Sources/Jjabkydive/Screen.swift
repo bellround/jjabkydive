@@ -196,6 +196,7 @@ final class Screen {
     private(set) var versions = Versions<Node>()
     private(set) var lastText = ""  // the last whole reading; ids of unchanged elements stay, so equal text means an equal screen
     private var lastCrop: (region: CGRect, scale: CGFloat)?  // what `then: screenshot` shows again
+    private var view: ShotMap?  // where a game is played
     private var pictures: [Int: CGImage] = [:]  // what Claude saw, by screenshot version
     private var awake: Set<pid_t> = [], web: Set<pid_t> = []  // apps whose content is a web page
 
@@ -450,13 +451,55 @@ final class Screen {
     }
 
     private func capture(_ crop: (region: CGRect, scale: CGFloat)?) throws -> (ShotMap, CGImage) {
+        try capturing(crop) { ($0, try await SCScreenshotManager.captureImage(contentFilter: $1, configuration: $2)) }
+    }
+
+    /// The colours at points of a screenshot, as they are now, red first. Without a version: of the same view as before.
+    func colors(_ version: Int?, _ points: [[Double]], picture: Bool) throws -> [String: Any] {
+        if let version { view = try versions.shot(version) }
+        guard let view else { throw Versions<Node>.stale }
+        let (map, image) = try capture((view.region, view.scale))
+        guard map == view else { throw Failure("The window has moved. Take a new screenshot.") }
+        let w = image.width, h = image.height
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var out: [String: Any] = ["colors": try points.map { point -> [Int] in
+            guard point.count == 2, point[0] >= 0, point[1] >= 0, Int(point[0]) < w, Int(point[1]) < h else { throw Failure("A point is outside the screenshot.") }
+            let i = (Int(point[1]) * w + Int(point[0])) * 4
+            return bytes[i..<i + 3].map(Int.init)
+        }]
+        if picture { out["image"] = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.7])?.base64EncodedString() }
+        return out
+    }
+
+    /// The colours of a point in a screenshot, red first, and what is needed to film the same view.
+    func filming<T>(_ version: Int, _ points: [[Double]], _ use: @escaping (ShotMap, [[Int]], SCContentFilter, SCStreamConfiguration) async throws -> T) throws -> T {
+        let map = try versions.shot(version)
+        guard let picture = pictures[version] else { throw Versions<Node>.stale }
+        let colors = try points.map { point -> [Int] in
+            guard point.count == 2, map.point(x: point[0], y: point[1]) != nil,
+                  let pixel = picture.cropping(to: CGRect(x: Int(point[0]), y: Int(point[1]), width: 1, height: 1)) else { throw Failure("A point is outside the screenshot.") }
+            var bytes = [UInt8](repeating: 0, count: 4)
+            CGContext(data: &bytes, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return bytes.prefix(3).map(Int.init)
+        }
+        return try capturing((map.region, map.scale)) { now, filter, config in
+            guard now == map else { throw Failure("The window has moved. Take a new screenshot.") }
+            return try await use(map, colors, filter, config)
+        }
+    }
+
+    private func capturing<T>(_ crop: (region: CGRect, scale: CGFloat)?,
+                              _ use: @escaping (ShotMap, SCContentFilter, SCStreamConfiguration) async throws -> T) throws -> T {
         let target = try requireTarget()
         guard CGPreflightScreenCaptureAccess() else {
             throw Failure("Screen Recording permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 Jjabkydive를 켜고 앱을 다시 실행해줘.")
         }
         guard let frame = try window().frame else { throw Failure("Could not find the window position.") }
         let done = DispatchSemaphore(value: 0)
-        var result: Result<(ShotMap, CGImage), Error> = .failure(Failure("The screenshot took too long."))
+        var result: Result<T, Error> = .failure(Failure("The screenshot took too long."))
         Task.detached {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -473,7 +516,8 @@ final class Screen {
                 config.width = Int(map.pixels.width)
                 config.height = Int(map.pixels.height)
                 config.showsCursor = false
-                result = .success((map, try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)))
+                config.colorSpaceName = CGColorSpace.sRGB  // so a colour is the same number in every picture
+                result = .success(try await use(map, filter, config))
             } catch { result = .failure(error) }
             done.signal()
         }

@@ -627,4 +627,23 @@ func selfCheck() {
     safety.block()
     expect(!safety.allows(3) && !safety.retarget(12, 3) && safety.target == 11, "stop blocks at once")
     expect((try? Actions.keyCode("cmd+Shift+a"))?.0 == kVK_ANSI_A && fails { _ = try Actions.keyCode("hyper+a") } && fails { _ = try Actions.keyCode("enter+") }, "key names")
+
+    // A white game, 100 x 50, with a black block. The player jumps while the block is near.
+    func game(_ block: CGRect?) -> [UInt8] {
+        (0..<50).flatMap { y in (0..<100).flatMap { x in [UInt8](repeating: block?.contains(CGPoint(x: x, y: y)) == true ? 0 : 255, count: 4) } }
+    }
+    let near: [Any] = ["<", ["get", "rock", "left"], 40.0], close: [Any] = ["and", ["<", ["get", "rock", "vx"], 0], ["<", ["abs", ["-", ["get", "rock", "x"], 25.0]], 1]]
+    let rock = Reflex.Thing(name: "rock", color: [255, 255, 255], other: true, tolerance: 40, area: [10, 0, 90, 50], around: nil)
+    let above = Reflex.Thing(name: "above", color: [0, 0, 0], other: false, tolerance: 40, area: [-5, -10, 10, 5], around: "rock")
+    var reflex = Reflex(things: [rock, above], rules: [.init(when: near, act: .press("space"), seconds: 0.05, every: 0.15), .init(when: near, act: .hold("left"), seconds: 0, every: 0)], until: close)
+    func step(_ block: CGRect?, _ t: Double) -> ([Reflex.Does], Bool) {
+        game(block).withUnsafeBufferPointer { reflex.step(Frame(base: $0.baseAddress!, stride: 400, width: 100, height: 50), t) }
+    }
+    expect(step(nil, 0).0.isEmpty && step(CGRect(x: 60, y: 20, width: 10, height: 10), 0.1).0.isEmpty, "a game thing that is missing or far does nothing")
+    expect(reflex.seen["rock"]?["n"] == 100 && reflex.seen["rock"]?["right"] == 70 && reflex.seen["above"]?["n"] == 0, "a game thing is found by colour")
+    let begun = step(CGRect(x: 30, y: 20, width: 10, height: 10), 0.2).0
+    expect(begun.contains(.down("space")) && begun.contains(.down("left")), "a rule presses its key")
+    expect(step(CGRect(x: 28, y: 20, width: 10, height: 10), 0.26).0 == [.up("space")], "a tap ends, a held key stays down")
+    let last = step(CGRect(x: 20, y: 20, width: 10, height: 10), 0.4)
+    expect(last.1 && last.0 == [.up("left")] && reflex.release().isEmpty, "at the end no key stays down")
 }

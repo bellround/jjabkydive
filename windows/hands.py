@@ -277,7 +277,7 @@ if sys.platform == "win32":
         ("GetWindowRect", wintypes.BOOL, [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]),
         ("EnumWindows", wintypes.BOOL, [EnumProc, wintypes.LPARAM]), ("GetWindowDC", wintypes.HDC, [wintypes.HWND]),
         ("ReleaseDC", ctypes.c_int, [wintypes.HWND, wintypes.HDC]), ("PrintWindow", wintypes.BOOL, [wintypes.HWND, wintypes.HDC, wintypes.UINT]),
-        ("PostMessageW", wintypes.BOOL, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
+        ("GetDC", wintypes.HDC, [wintypes.HWND]), ("PostMessageW", wintypes.BOOL, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
         ("AttachThreadInput", wintypes.BOOL, [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]),
         ("MapVirtualKeyW", wintypes.UINT, [wintypes.UINT, wintypes.UINT]),
     ):
@@ -290,6 +290,7 @@ if sys.platform == "win32":
         getattr(gdi32, name).restype = wintypes.HANDLE
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.BitBlt.argtypes = [wintypes.HDC, *[ctypes.c_int] * 4, wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
     gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
     gdi32.DeleteObject.argtypes, gdi32.DeleteDC.argtypes = [wintypes.HGDIOBJ], [wintypes.HDC]
     gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
@@ -479,6 +480,7 @@ class Hands:
         self.clicked: Node | None = None
         self.described = None  # what the approval check was told about the keyboard focus
         self.visit = None  # (window of the user, task)
+        self.player = self.view = None
 
     # --- target ---
 
@@ -624,15 +626,15 @@ class Hands:
         return shot, image.convert("RGB").crop(box).resize(shot.pixels, Image.LANCZOS)
 
     @staticmethod
-    def print_window(hwnd, width: int, height: int):
-        """A picture of a window behind others."""
+    def print_window(hwnd, width: int, height: int, place: tuple[int, int] | None = None):
+        """A picture of a window behind others, or with `place` of that part of the screen, which is quicker than ImageGrab."""
         from PIL import Image
-        source = user32.GetWindowDC(hwnd)
+        source = user32.GetDC(None) if place else user32.GetWindowDC(hwnd)
         memory, bitmap = gdi32.CreateCompatibleDC(source), gdi32.CreateCompatibleBitmap(source, width, height)
         old = gdi32.SelectObject(memory, bitmap)
         try:
-            if not user32.PrintWindow(hwnd, memory, 2):
-                raise Failure("The window could not be pictured in the background.")
+            if not (gdi32.BitBlt(memory, 0, 0, width, height, source, *place, 0x00CC0020) if place else user32.PrintWindow(hwnd, memory, 2)):
+                raise Failure("The window could not be pictured.")
             header = ctypes.create_string_buffer(
                 (40).to_bytes(4, "little") + width.to_bytes(4, "little") + (-height).to_bytes(4, "little", signed=True)
                 + (1).to_bytes(2, "little") + (32).to_bytes(2, "little") + bytes(24), 40)
@@ -742,6 +744,10 @@ class Hands:
                     raise Failure("The window is behind the app the user is in, so a circle would mark the wrong thing.")
                 self.mark(rect, a.get("label") or "")
                 return {"ok": True, "text": "The circle is on the screen. It goes away when the user clicks or scrolls."}
+            if tool == "colors":
+                if self.safety.needs_look:
+                    raise Failure(STEPPED_IN)
+                return {"ok": True, **self.colors(a)}
             if tool == "describe":
                 return {"ok": True, "info": self.describe(a)}
             if tool == "resolve_app":
@@ -778,6 +784,9 @@ class Hands:
 
     def act(self, tool: str, a: dict, task: int) -> dict:
         self.safety.check(task)
+        if self.player and tool != "play":
+            self.player.stop()  # two would fight over the keys
+            self.player = None
         if tool == "open_app":
             note = self.open(a["app"], bool(a.get("front")), task)
             self.forget_after_intervention()
@@ -793,6 +802,8 @@ class Hands:
                 away = self.away()
             if self.safety.needs_look:
                 raise Failure(STEPPED_IN)
+            if tool == "play":
+                return self.play(a, away, task)
             note, front, visit = "Done.", user32.GetForegroundWindow(), self.visit
             if tool == "click":
                 self.click(a, away, task)
@@ -821,6 +832,66 @@ class Hands:
             shot = self.shoot()
             return {"text": note + "\n" + shot["text"], "image": shot["image"]}
         return {"text": note, "screen": self.settled() if then == "quick" else self.look()}
+
+    # --- playing ---
+
+    def colors(self, a: dict) -> dict:
+        """The colours at points of a screenshot, as they are now. Without `version`: of the same view as before."""
+        if "version" in a:
+            self.view = self.versions.shot(a["version"])
+        if not self.view:
+            raise Failure(STALE)
+        shot, image = self.capture(self.view)
+        if any(not (0 <= x < image.width and 0 <= y < image.height) for x, y in a["points"]):
+            raise Failure("A point is outside the screenshot.")
+        out = {"colors": [image.getpixel((int(x), int(y))) for x, y in a["points"]]}
+        if a.get("picture"):
+            data = io.BytesIO()
+            image.save(data, "JPEG", quality=70)
+            out |= {"image": base64.b64encode(data.getvalue()).decode(), "text": ""}
+        return out
+
+    def play(self, a: dict, away: bool, task: int) -> dict:
+        """Starts new rules, or goes on with the ones it has, and tells after a while how it went."""
+        import reflex
+        if "rules" in a:
+            if away:
+                self.come_forward(a, task)
+            shot, seen = self.versions.shot(a["version"]), self.pictures.get(int(a["version"]))
+            if seen is None:
+                raise Failure(STALE)
+            self.require_front(task)
+            width, height = round(shot.width), round(shot.height)
+
+            def grab():
+                image = self.print_window(None, width, height, (round(shot.left), round(shot.top)))
+                return image if image.size == shot.pixels else image.resize(shot.pixels)
+
+            def do(what, key):
+                if what == "click":
+                    self.mouse(shot.point(*key), False, task)
+                elif what == "down":
+                    self.require_front(task)
+                    send([key_event(key_code(key), False, key in EXTENDED)])
+                else:
+                    send([key_event(key_code(key), True, key in EXTENDED)])
+
+            if self.player:
+                self.player.stop()
+            try:
+                self.player = reflex.Player(a, seen, grab, do, lambda: self.require_front(task))
+            except ValueError as e:
+                self.player = None
+                raise Failure(str(e)) from None
+            self.player.start()
+        elif not self.player:
+            raise Failure("Nothing is being played. Send rules.")
+        text, picture = self.player.watch(a["seconds"], lambda: self.safety.check(task))
+        if self.player.ended:
+            self.player = None
+        out = io.BytesIO()
+        picture.save(out, "JPEG", quality=75)
+        return {"text": text, "image": base64.b64encode(out.getvalue()).decode()}
 
     # --- clicking ---
 

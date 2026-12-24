@@ -228,6 +228,28 @@ def test_risks():
     assert "Shift+Enter" in A.describe("type_text", {"text": "a\nb"}, {"app": DISCORD, "away": True})
 
 
+def test_play():
+    ok = {"version": 1, "things": [{"name": "me", "at": [1, 2]}, {"name": "rock", "not_at": [5, 5], "area": [0, 0, 9, 9], "around": "me"}],
+          "rules": [{"when": "rock.left - me.right < 60 + 4*t and not me.vy > 0", "press": "Space"}, {"when": "1", "hold": "left"}], "start": ["Return"]}
+    plan = A.check_play(ok)
+    assert plan["rules"][0]["when"] == ["and", ["<", ["-", ["get", "rock", "left"], ["get", "me", "right"]], ["+", 60.0, ["*", 4.0, ["t"]]]],
+                                        ["not", [">", ["get", "me", "vy"], 0.0]]]
+    assert plan["rules"][0]["press"] == "space" and plan["things"][0]["tolerance"] == 40 and A.check_play({"seconds": 5}) == {"seconds": 5}
+    # The keys count like pressed ones.
+    assert [k for k, _ in A.risks("play", plan, {})] == ["enter", "coordinate_click", "key"][:len(A.risks("play", plan, {}))] and ("enter", "") in A.risks("play", plan, {})
+    assert "enter, space, left" in A.describe("play", plan, {"app": DISCORD})
+    code = ["__import__('os').system('x')", "me.__class__", "me.left.real", "open", "[1]", "'a'", "me.left ** 9", "(lambda: 1)()", "x.left < 1", "me.left if t else 1", "abs", "min(1)", "1 <", ""]
+    bad = [{**ok, "rules": [{"when": c, "press": "a"}]} for c in code]
+    bad += [{**ok, "rules": [{"when": "1", "press": k}]} for k in ("cmd+q", "fn", "")] + [{**ok, "rules": [{"when": "1"}]}, {**ok, "rules": []}, {"seconds": 99}]
+    bad += [{**ok, "things": [{"name": n, "at": [1, 1]}]} for n in ("t", "A", "a b")] + [{**ok, "things": [{"name": "me", "at": [1]}]}, {**ok, "rules": [{"when": "1", "click": "who"}]}]
+    for args in bad:
+        try:
+            A.check_play(args)
+        except A.Refused:
+            continue
+        raise AssertionError(args)
+
+
 async def test_press_keys():
     keys = lambda *k, **more: A.check_keys({"keys": list(k), **more})
     button = {"element": {"role": "AXTextArea", "label": ""}}

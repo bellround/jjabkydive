@@ -46,6 +46,7 @@ final class Actions {
     private var clicked: AXUIElement?  // the last element clicked by id
     private var describedAway = false  // whether the approval check knew that newlines would be typed as keys
     private var focusChanges = 0  // tells two elements with the same name apart
+    private var player: Player?
     private var visit: (from: NSRunningApplication, task: Int)?  // where the user was before we came to the front; main thread only
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
@@ -82,6 +83,9 @@ final class Actions {
             case "show":
                 try show(args, task)
                 return ["ok": true, "text": "The circle is on the screen. It goes away when the user clicks or scrolls."]
+            case "colors":
+                guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+                return try screen.colors(args["version"] as? Int, args["points"] as? [[Double]] ?? [], picture: args["picture"] as? Bool == true).merging(["ok": true]) { $1 }
             case "describe":
                 return ["ok": true, "info": try describe(args)]
             case "resolve_app":
@@ -187,6 +191,10 @@ final class Actions {
         try waitForSystemDialog(task)
         guard turnsAway || !safety.needsLook else { throw Failure("The user stepped in, so the screen may have changed. Call look first.") }
 
+        if tool != "play" {  // two would fight over the keys
+            player?.stop()
+            player = nil
+        }
         let away = isAway
         if !away, !turnsAway {
             // 2. The chat window must not catch what is meant for the app.
@@ -200,6 +208,7 @@ final class Actions {
         // 4 and 5. Per tool.
         var note = "Done."
         switch tool {
+        case "play": return try play(args, away, task)
         case "click":
             do { try click(args, away, task) } catch let failure as Failure {
                 // Without asking Claude again, which takes seconds. With approvals on, coming to the front is asked first instead.
@@ -322,6 +331,61 @@ final class Actions {
             try requireFront()
             Thread.sleep(forTimeInterval: min(0.03, max(0, end.timeIntervalSinceNow)))
         }
+    }
+
+    /// Starts new rules, or goes on with the ones it has, and tells after a while how it went.
+    private func play(_ args: [String: Any], _ away: Bool, _ task: Int) throws -> [String: Any] {
+        guard !away else { throw Self.needsFront }
+        if let list = args["rules"] as? [[String: Any]] {
+            let things = args["things"] as? [[String: Any]] ?? [], first = args["start"] as? [String] ?? []
+            let rules = try list.map { rule -> Reflex.Rule in
+                let act: Reflex.Act
+                if let key = rule["press"] as? String { act = .press(key) } else if let key = rule["hold"] as? String { act = .hold(key) }
+                else if let name = rule["click"] as? String { act = .clickThing(name) }
+                else if let place = rule["click"] as? [Double], place.count == 2 { act = .click(place) } else { throw Failure("A rule does nothing.") }
+                return Reflex.Rule(when: rule["when"] ?? 0, act: act, seconds: (rule["ms"] as? Double ?? 50) / 1000, every: (rule["every"] as? Double ?? 150) / 1000)
+            }
+            let keys = first + rules.compactMap { if case .press(let k) = $0.act { k } else if case .hold(let k) = $0.act { k } else { nil } }
+            let codes = Dictionary(try keys.map { ($0, try Self.keyCode($0)) }) { $1 }
+            player?.stop()
+            player = nil
+            let points = things.compactMap { ($0["at"] ?? $0["not_at"]) as? [Double] }
+            player = try screen.filming(args["version"] as? Int ?? 0, points) { [self] map, colors, filter, config in
+                var colors = colors[...]
+                let made = try things.map { thing -> Reflex.Thing in
+                    let color: [Int]
+                    if let hex = (thing["color"] as? String).flatMap({ Int($0.dropFirst(), radix: 16) }) { color = [hex >> 16, hex >> 8 & 255, hex & 255] }
+                    else if let one = colors.popFirst() { color = one } else { throw Failure("A thing has no colour.") }
+                    return Reflex.Thing(name: thing["name"] as? String ?? "", color: color, other: thing["not_at"] != nil,
+                                        tolerance: Int(thing["tolerance"] as? Double ?? 40), area: thing["area"] as? [Double], around: thing["around"] as? String)
+                }
+                let new = Player(Reflex(things: made, rules: rules, until: args["until"]))
+                let guarded = { [self] in
+                    try check(task)
+                    guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+                    try requireFront()
+                    guard !IsSecureEventInputEnabled() else { throw Failure("A password is being entered.") }
+                }
+                try await new.start(filter, config, first: first, wrap: { [self] in try typingLatin(Array(codes.values), $0) }, act: { [self] in
+                    switch $0 {
+                    case .down(let key):
+                        try guarded()
+                        try post(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: true), task)
+                    case .up(let key): send(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: false))
+                    case .click(let x, let y):
+                        try guarded()
+                        if let point = map.point(x: x, y: y) { try mouseClick(point, false, task) }
+                    }
+                }, guarded: guarded)
+                return new
+            }
+        }
+        guard let player else { throw Failure("Nothing is being played. Send rules.") }
+        let (text, image) = try player.watch(args["seconds"] as? Double ?? 10) { try check(task) }
+        if !player.ended.isEmpty { self.player = nil }
+        var answer: [String: Any] = ["text": text]
+        answer["image"] = image
+        return answer
     }
 
     private func freeKeyboard() {

@@ -3,6 +3,7 @@
 Every rule that decides whether an action may run lives here in code, not in the prompt.
 """
 
+import ast
 import asyncio
 import json
 import os
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+import blocks
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -130,11 +132,24 @@ GAME_MODEL = "opus"  # in a simulated Tetris it cleared far more lines per cent 
 GAME_PROMPT = """\
 Game mode: play the game on the user's screen, well and without stopping. These rules come first:
 - Say nothing between moves, and never ask whether to go on. Play until the game is over, the goal is reached or the user stops you. \
-Then give the result and score in one short sentence. Do not start another game unless asked.
+Then give the result and score in one short sentence. Do not start another game unless asked, except with `play`: the first rounds teach you, so \
+start again with better rules until a round goes really well, or after 8 rounds.
 - Start with one screenshot of the window and then one of only the board, the next pieces and the score. From then on every call is \
 press_keys or click with then="screenshot".
-- Time runs while you think. In a real-time game press its pause key as the last key of every call and again as the first key of the next one \
-(usually p or escape), as long as the board stays visible while paused. If there is no such pause, send longer batches.
+- Time runs while you think. If a real-time game has a pause key (usually p or escape) and the board stays visible while paused, press it as \
+the last key of every call and again as the first key of the next one.
+- A real-time game without pause is far too fast for you: use `play`. You write the reflexes, the app plays with them many times a second and \
+goes on while you think. Work like this: one screenshot, one of the part that matters (whole playing field, little else), then `play` at once \
+with simple rules and `start` for the key that starts the game. It returns when nothing moves any more (the round is over) or after `seconds`. \
+Study the film: what killed you, was the reaction too early, too late, or was the thing not seen at all? The report shows what each thing looked like to the app. \
+Change one or two numbers and play again, in the same call as the restart. Do not think long between rounds; a try tells you more. \
+While a round is going well call `play` with only `seconds` to keep watching, and send better rules if you see a danger; they take over without a gap.
+- Tetris and other falling blocks without pause: use `blocks`, not `play` and not your own moves. It reads the board, works out every place and plays by itself. \
+Give the board exactly: the inner edge of the cells, without the frame. If the board it reports does not match the picture, correct the numbers and send it again.
+- Rules for `play`: find obstacles with `not_at` on the empty background and an `area` that leaves out the player, the ground and the score. \
+Speeding up: react earlier as time goes, e.g. "rock.left - me.right < 60 + 4*t", or by time to impact with vx. A thing that moves with \
+the player, such as "is something above me", is an area `around` the player. For chasing or catching, hold left while the target is left of you and right while it is right, \
+and aim at where it will be: ball.x + ball.vx * (me.top - ball.bottom) / ball.vy. Leave a gap of a few pixels in the middle, or it trembles.
 - Before each move read the board exactly: which columns are filled and how high, where your piece is, what comes next. Then send the \
 whole move in one call, and the moves for the next visible pieces too when you are sure of them.
 - Falling blocks: keep the stack low and flat, never cover a hole, fill whole rows. Move to the wall first when the column is unclear, then count from there.
@@ -275,6 +290,12 @@ def risks(name: str, args: dict, info: dict) -> list[tuple[str, str]]:
             after = info if i == 0 else {**info, "element": None}
             found += [r for r in risks("press_key", {"key": key, "risky": flagged}, after) if r not in found]
         return found
+    if name == "blocks":
+        return risks("press_keys", {"keys": [*args["start"], *args["keys"]], "risky": flagged}, {**info, "element": None})
+    if name == "play":
+        keys = list(dict.fromkeys([*args.get("start", []), *(r.get("press") or r.get("hold") for r in args.get("rules", []) if "click" not in r)]))
+        found = risks("press_keys", {"keys": keys, "risky": flagged}, {**info, "element": None}) if keys else []
+        return found + ([("coordinate_click", "")] if any("click" in r for r in args.get("rules", [])) and ("coordinate_click", "") not in found else [])
     if name == "type_text":
         if info.get("terminal") and NEWLINE.search(args["text"]):
             return [("terminal_newline", "")]
@@ -320,6 +341,13 @@ def describe(name: str, args: dict, info: dict) -> str:
         if risks(name, args, info) and NEWLINE.search(args["text"]):
             warn = "\n줄바꿈이 있어 터미널이면 명령이 바로 실행될 수 있음." if info.get("terminal") else "\n줄바꿈을 Shift+Enter로 넣어서 앱에 따라 전송될 수 있음."
         return f"{app}에 아래 글 입력하기{warn}\n---\n{args['text']}\n---\n"
+    if name == "blocks":
+        return f"{app}에서 떨어지는 블록을 스스로 쌓기 (쓰는 키: {', '.join(dict.fromkeys([*args['start'], *args['keys']]))})"
+    if name == "play":
+        if not args.get("rules"):
+            return f"{app}에서 같은 규칙으로 계속 플레이하기"
+        keys = dict.fromkeys([*args["start"], *("클릭" if "click" in r else r.get("press") or r["hold"] for r in args["rules"])])
+        return f"{app}에서 화면을 보며 스스로 플레이하기 (쓰는 키: {', '.join(keys)})"
     return f"{app}에서 스크롤하기"
 
 
@@ -446,6 +474,7 @@ class Agent:
     seen: str | None = None  # the window text Claude knows, which changes are measured against
     connecting: asyncio.Lock = field(default_factory=asyncio.Lock)
     warming: asyncio.Task | None = None
+    stacker: "Stacker | None" = None
     spent: dict = field(default_factory=dict)  # where the time of this task went
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one tool at a time
 
@@ -539,8 +568,37 @@ class Agent:
             self.record("did", what)
             return answer
 
+    async def stack(self, args: dict) -> dict:
+        """Falling blocks. The playing goes on in the background, also while Claude thinks."""
+        async with self.lock:
+            if "board" not in args:
+                if not self.stacker:
+                    raise Refused("No blocks are being played. Give the board.")
+            else:
+                await self.unstack()
+                await self.checked("blocks", args)
+                self.stacker = Stacker(self.call, args)
+                self.stacker.job = asyncio.create_task(self.stacker.run())
+            stacker = self.stacker
+            await asyncio.wait({stacker.job}, timeout=args["seconds"])
+            if self.stopped:
+                raise Refused("The user stopped this task.")
+            answer = {"text": stacker.report()}
+            if stacker.job.done() or "board" in args:
+                answer["image"] = (await self.call("colors", {"points": [], "picture": True})).get("image")
+            if stacker.job.done():
+                self.stacker = None
+            return answer
+
+    async def unstack(self) -> None:
+        stacker, self.stacker = self.stacker, None
+        if stacker:
+            stacker.job.cancel()
+            await asyncio.gather(stacker.job, return_exceptions=True)
+
     async def act(self, name: str, args: dict) -> dict:
         async with self.lock:
+            await self.unstack()  # two would fight over the keys
             answer = await self.checked(name, args)
             if "screen" in answer:
                 answer["text"] += "\n" + self.news(answer["screen"])
@@ -555,6 +613,8 @@ class Agent:
     async def checked(self, name: str, args: dict, on_clicked: bool = False) -> dict:
         """The only way to act. `on_clicked`: only if the keyboard focus is on the element clicked last."""
         info = (await self.call("describe", {"tool": name, **args}))["info"]
+        if name in {"play", "blocks"} and info.get("terminal"):
+            raise Refused("Not in a terminal or code editor: keys pressed by themselves could run something there.")
         if on_clicked:
             for _ in range(25):  # web pages move the focus a moment after the click
                 if info.get("on_clicked"):
@@ -573,8 +633,12 @@ class Agent:
             self.record("refused", summary(name, args, info, done=False) + " (실행 안 함)")
             raise
         app = clean(info["app"]["name"])
+        if name == "blocks":  # played from here, key by key
+            self.status(f"{app}에서 블록 쌓는 중")
+            self.record("did", summary(name, args, info))
+            return {}
         self.status({"click": f"{app}에서 클릭 중", "type_text": f"{app}에 입력 중", "press_key": f"{app}에서 키 누르는 중",
-                     "press_keys": f"{app}에서 키 누르는 중",
+                     "press_keys": f"{app}에서 키 누르는 중", "play": f"{app}에서 플레이하는 중",
                      "scroll": f"{app}에서 스크롤 중", "open_app": f"{app} 여는 중"}[name])
         try:
             answer = await self.call(name, {**args, "visit": self.mode == "never"} if name != "open_app" else args)
@@ -721,6 +785,33 @@ class Agent:
                  "right@400 holds a key for 400 ms, and wait@300 waits before the next one.",
                  schema(["keys"], keys={"type": "array", "items": string, "minItems": 1, "maxItems": 60}, **then, **risky),
                  )(wrap(lambda a: self.act("press_keys", check_keys(a)))),
+            tool("play", "Play a real-time game with reflexes: the app checks your rules many times a second and presses the keys itself, also while you think, until "
+                 "new rules, another action, or the end of the task. Things are found by colour in every frame. All coordinates are pixels of the screenshot `version`. "
+                 "Conditions are like \"rock.left - me.right < 80 and me.vy >= 0\": thing.n (pixels found, 0 if not there) .left .right .top .bottom .x .y (centre) .w .h "
+                 ".vx .vy (pixels a second), t (seconds since these rules began), + - * /, comparisons, and, or, not, abs, min, max. A thing that is not there makes comparisons false. "
+                 "Returns after `seconds`, or sooner when nothing moves any more, with what was seen and a film of the last moments. Only `seconds`: go on with the same rules.",
+                 schema(version=number, seconds={**number, "description": "how long to watch before you hear back, 1 to 20"},
+                        start={"type": "array", "items": string, "description": "keys pressed once at the beginning, such as the one that starts the game"},
+                        things={"type": "array", "items": schema(["name"], name=string,
+                                at={"type": "array", "items": number, "description": "[x, y] of a point on it: everything of that colour counts"},
+                                not_at={"type": "array", "items": number, "description": "[x, y] on the background: everything of another colour counts"},
+                                color={**string, "description": "#rrggbb, instead of a point"}, tolerance={**number, "description": "0 to 255, default 40"},
+                                area={"type": "array", "items": number, "description": "[x, y, width, height] to search in"},
+                                around={**string, "description": "an earlier thing: area then moves along, counted from its centre"})},
+                        rules={"type": "array", "items": schema(["when"], when=string, press={**string, "description": "tap this key"},
+                               hold={**string, "description": "keep this key down as long as the condition is true"},
+                               click={"description": "name of a thing, or [x, y]"}, ms={**number, "description": "how long a tap lasts, default 50"},
+                               every={**number, "description": "ms between two taps, default 150"})},
+                        until={**string, "description": "condition to stop at"}, **risky))(wrap(lambda a: self.act("play", {**check_play({k: v for k, v in a.items() if k != "risky"}), **({"risky": True} if a.get("risky") else {})}))),
+            tool("blocks", "Play Tetris or a similar game with falling blocks of 4 cells: the app reads the board, finds the best place and presses the keys, also while you think, "
+                 "until another action or the end of the task. Returns after `seconds`, or when no piece falls any more. Only `seconds`: go on.",
+                 schema(version=number, board={"type": "array", "items": number, "description": "[x, y, width, height] of the cells in that screenshot, in its pixels"},
+                        columns={**number, "description": "default 10"}, rows={**number, "description": "visible rows, default 20"},
+                        empty={"type": "array", "items": number, "description": "[x, y] of the middle of an empty cell"},
+                        left=string, right=string, rotate={**string, "description": "default up"},
+                        drop={**string, "description": "key that drops at once, default space; down if there is none"},
+                        start={"type": "array", "items": string, "description": "keys pressed first, such as the one that starts the game"},
+                        seconds={**number, "description": "1 to 60, default 20"}, **risky))(wrap(lambda a: self.stack({**check_blocks({k: v for k, v in a.items() if k != "risky"}), **({"risky": True} if a.get("risky") else {})}))),
             tool("add_events", "Add events to the user's calendar directly.",
                  schema(["events"], events={"type": "array", "minItems": 1, "maxItems": 60, "items": schema(
                      ["title", "start", "end"], title=string, start={**string, "description": "local time, 2026-12-24T08:40"}, end=string,
@@ -857,6 +948,7 @@ class Agent:
                 self.emit({"type": "error", "task": task, "message": failure})
             await self.disconnect()  # start clean next time
         finally:
+            await self.unstack()
             self.record("said", "".join(said).strip())
             # Not shown in the record window; for finding out why something was slow.
             self.record("time", json.dumps({"all": round(time.time() - began, 1), **{k: round(v, 1) for k, v in self.spent.items()}}))
@@ -970,6 +1062,180 @@ def check_keys(args: dict) -> dict:
         raise Refused("Hold and wait at most 10 seconds in one call.")
     # Apart from the names, so every check of what a key does sees the plain key.
     return {**args, "keys": names, **({"holds": holds, "waits": waits} if any(holds + waits) else {})}
+
+
+FIELDS = {"n", "left", "right", "top", "bottom", "x", "y", "w", "h", "vx", "vy"}
+BINARY = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Lt: "<", ast.Gt: ">", ast.LtE: "<=", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
+
+
+def compiled(text: str, names: set[str]):
+    """A condition as nested lists of a few known operations. Nothing in it can run as code."""
+    def walk(e):
+        match e:
+            case ast.Constant(value=bool() | int() | float()):
+                return float(e.value)
+            case ast.Name(id="t"):
+                return ["t"]
+            case ast.Attribute(value=ast.Name(id=name), attr=field) if name in names and field in FIELDS:
+                return ["get", name, field]
+            case ast.BinOp() if type(e.op) in BINARY:
+                return [BINARY[type(e.op)], walk(e.left), walk(e.right)]
+            case ast.UnaryOp(op=ast.USub()):
+                return ["-", 0, walk(e.operand)]
+            case ast.UnaryOp(op=ast.Not()):
+                return ["not", walk(e.operand)]
+            case ast.BoolOp():
+                return ["and" if isinstance(e.op, ast.And) else "or", *map(walk, e.values)]
+            case ast.Compare() if all(type(o) in BINARY for o in e.ops):
+                sides = [walk(x) for x in (e.left, *e.comparators)]
+                parts = [[BINARY[type(o)], a, b] for o, a, b in zip(e.ops, sides, sides[1:])]
+                return parts[0] if len(parts) == 1 else ["and", *parts]
+            case ast.Call(func=ast.Name(id="abs"), args=[one], keywords=[]):
+                return ["abs", walk(one)]
+            case ast.Call(func=ast.Name(id="min" | "max" as name), args=[a, b], keywords=[]):
+                return [name, walk(a), walk(b)]
+        raise Refused(f"{text!r}: use only {', '.join(sorted(names)) or 'things you listed'} with .{' .'.join(sorted(FIELDS))}, t, numbers, "
+                      "+ - * / < > <= >= == !=, and, or, not, abs(a), min(a, b), max(a, b).")
+
+    if len(text) > 400:
+        raise Refused("A condition is at most 400 characters.")
+    try:
+        return walk(ast.parse(text.strip(), mode="eval").body)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        raise Refused(f"Cannot read the condition {text!r}.") from None
+
+
+def check_play(args: dict) -> dict:
+    """What the app needs to play by itself. Without rules it goes on with the ones it has."""
+    seconds = args.get("seconds", 10)
+    if not 1 <= seconds <= 20:
+        raise Refused("seconds must be 1 to 20.")
+    if "rules" not in args:
+        if set(args) - {"seconds"}:
+            raise Refused("Send the rules too, or only seconds to go on with the rules of before.")
+        return {"seconds": seconds}
+    things, names, rules, does = [], set(), [], ("press", "hold", "click")
+    if "version" not in args or not 1 <= len(args["rules"]) <= 20 or len(args.get("things", [])) > 12:
+        raise Refused("Give version, 1 to 20 rules and at most 12 things.")
+    for thing in args.get("things", []):
+        name = thing["name"]
+        if not re.fullmatch(r"[a-z_]{1,20}", name) or name in names | {"t", "abs", "min", "max", "and", "or", "not", "if", "in", "is"}:
+            raise Refused(f"{name!r}: every thing needs its own short name of small letters.")
+        if sum(k in thing for k in ("at", "not_at", "color")) != 1:
+            raise Refused(f"{name}: give one of at, not_at, color.")
+        if "color" in thing and not re.fullmatch(r"#[0-9a-fA-F]{6}", thing["color"]):
+            raise Refused(f"{name}: color is like #ff8800.")
+        if "around" in thing and (thing["around"] not in names or "area" not in thing):
+            raise Refused(f"{name}: around needs an earlier thing and an area, counted from its centre.")
+        if any(len(thing.get(k, [0] * size)) != size for k, size in (("at", 2), ("not_at", 2), ("area", 4))):
+            raise Refused(f"{name}: at and not_at are [x, y], area is [x, y, width, height].")
+        names.add(name)
+        things.append({**thing, "tolerance": min(200, max(1, thing.get("tolerance", 40)))})
+    for rule in args["rules"]:
+        if sum(k in rule for k in does) != 1:
+            raise Refused("Every rule needs one of press, hold, click.")
+        new = {"when": compiled(rule["when"], names), "ms": min(3000, max(20, rule.get("ms", 50))), "every": min(10_000, max(30, rule.get("every", 150)))}
+        for kind in ("press", "hold"):
+            if kind in rule:
+                new[kind] = canonical_key(rule[kind])
+                if "+" in new[kind]:
+                    raise Refused("Rules take single keys, without cmd, ctrl, alt or shift.")
+        if "click" in rule:
+            new["click"] = rule["click"]
+            if not (rule["click"] in names if isinstance(rule["click"], str) else len(rule["click"]) == 2):
+                raise Refused("click is the name of a thing or [x, y].")
+        rules.append(new)
+    start = check_keys({"keys": args["start"]})["keys"] if args.get("start") else []
+    return {"version": args["version"], "seconds": seconds, "things": things, "rules": rules, "start": start,
+            **({"until": compiled(args["until"], names)} if args.get("until") else {})}
+
+
+def check_blocks(args: dict) -> dict:
+    seconds = args.get("seconds", 20)
+    if not 1 <= seconds <= 60:
+        raise Refused("seconds must be 1 to 60.")
+    if "board" not in args:
+        if set(args) - {"seconds"}:
+            raise Refused("Give the board too, or only seconds to go on.")
+        return {"seconds": seconds}
+    columns, rows = int(args.get("columns", 10)), int(args.get("rows", 20))
+    if "version" not in args or len(args["board"]) != 4 or len(args.get("empty", [])) != 2 or not (4 <= columns <= 20 and 8 <= rows <= 30):
+        raise Refused("Give version, board as [x, y, width, height] and empty as [x, y]; 4 to 20 columns, 8 to 30 rows.")
+    keys = [canonical_key(args.get(k, usual)) for k, usual in (("left", "left"), ("right", "right"), ("rotate", "up"), ("drop", "space"))]
+    if any("+" in k for k in keys):
+        raise Refused("Only single keys, without cmd, ctrl, alt or shift.")
+    return {"version": args["version"], "seconds": seconds, "board": args["board"], "empty": args["empty"], "columns": columns, "rows": rows,
+            "keys": keys, "start": check_keys({"keys": args["start"]})["keys"] if args.get("start") else []}
+
+
+class Stacker:
+    """Reads the board, works out the best place, presses the keys, over and over."""
+
+    def __init__(self, call, args: dict):
+        self.call, self.args, self.size = call, args, (args["columns"], args["rows"])
+        self.job: asyncio.Task | None = None
+        self.placed = self.lines = 0
+        self.stack, self.piece, self.ended, self.other_way, self.empty = blocks.Cells(), None, "", False, None
+
+    async def look(self) -> None:
+        x, y, width, height = self.args["board"]
+        columns, rows = self.size
+        points = [[x + (c + 0.5) * width / columns, y + (r + 0.5) * height / rows] for r in range(rows) for c in range(columns)]
+        first = {"version": self.args["version"], "points": [self.args["empty"], *points]} if self.empty is None else {"points": points}
+        colors = (await self.call("colors", first))["colors"]
+        if self.empty is None:
+            self.empty, colors = colors[0], colors[1:]
+        self.stack, self.piece = blocks.read(colors, self.empty, columns, rows)
+
+    async def press(self, keys: list[str]) -> None:
+        for i in range(0, len(keys), 60):
+            await self.call("press_keys", {"keys": keys[i:i + 60], "then": "nothing"})
+
+    async def run(self) -> None:
+        left, right, rotate, drop = self.args["keys"]
+        columns, rows = self.size
+        expected, before, seen = None, None, time.monotonic()
+        try:
+            await self.look()  # the colour of an empty cell, before anything moves
+            if self.args["start"]:
+                await self.press(self.args["start"])
+            while True:
+                await self.look()
+                if not self.piece:
+                    if time.monotonic() - seen > 4:
+                        self.ended = "No falling piece for 4 seconds: the game is over, or the board or the empty point is wrong."
+                        return
+                    await asyncio.sleep(0.02)
+                    continue
+                seen = time.monotonic()
+                if self.stack not in (expected, before):  # perhaps in the middle of an animation
+                    before = self.stack
+                    continue
+                stack = self.stack
+                turns, cells, column = blocks.best(stack, self.piece, columns, rows)
+                if turns:
+                    await self.press([rotate] * ((4 - turns) % 4 if self.other_way else turns))
+                    for _ in range(6):
+                        await self.look()
+                        if self.piece and blocks.shape(self.piece) == cells:
+                            break
+                        await asyncio.sleep(0.02)
+                    else:
+                        if not self.piece:
+                            continue
+                        if turns % 2 and blocks.shape(self.piece) == blocks.turned(blocks.turned(cells)):
+                            self.other_way = not self.other_way  # this game turns the other way round
+                        _, cells, column = blocks.best(stack, self.piece, columns, rows, turning=False)
+                move = column - min(x for x, _ in self.piece)
+                await self.press([left if move < 0 else right] * abs(move) + [drop] * (rows if drop == "down" else 1))
+                expected, full = blocks.dropped(stack, {(x + column, y) for x, y in cells}, columns, rows)
+                self.placed, self.lines, before = self.placed + 1, self.lines + full, None
+        except Refused as e:
+            self.ended = f"Stopped: {e}"
+
+    def report(self) -> str:
+        return (f"{self.ended or 'Still playing by itself.'} {self.placed} pieces placed, about {self.lines} rows cleared. The board as read (# settled, o falling):\n"
+                + blocks.drawn(self.stack, self.piece, *self.size))
 
 
 def check_step(step: dict) -> list[tuple[str, dict]]:
