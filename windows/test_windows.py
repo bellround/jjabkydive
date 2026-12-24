@@ -215,8 +215,9 @@ def live_form(d: Driver):
             d("click", element=ids(screen, "name")[0], then="nothing")
             d("type_text", text="뒤에서", then="nothing")
             screen = d("look")["screen"]
+            screen = d("click", element=ids(screen, "private")[0])["screen"]
             screen = d("click", element=ids(screen, "save")[0])["screen"]
-            assert "saved 뒤에서 /" in screen, screen
+            assert "saved 뒤에서 / 첫 줄+둘째 줄 / False" in screen, screen
             assert H.user32.GetForegroundWindow() == paint
             assert d("screenshot")["image"]
             screen = d("look")["screen"]

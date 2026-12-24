@@ -277,6 +277,7 @@ if sys.platform == "win32":
         ("GetWindowRect", wintypes.BOOL, [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]),
         ("EnumWindows", wintypes.BOOL, [EnumProc, wintypes.LPARAM]), ("GetWindowDC", wintypes.HDC, [wintypes.HWND]),
         ("ReleaseDC", ctypes.c_int, [wintypes.HWND, wintypes.HDC]), ("PrintWindow", wintypes.BOOL, [wintypes.HWND, wintypes.HDC, wintypes.UINT]),
+        ("PostMessageW", wintypes.BOOL, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
         ("AttachThreadInput", wintypes.BOOL, [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]),
         ("MapVirtualKeyW", wintypes.UINT, [wintypes.UINT, wintypes.UINT]),
     ):
@@ -792,7 +793,7 @@ class Hands:
                 away = self.away()
             if self.safety.needs_look:
                 raise Failure(STEPPED_IN)
-            note = "Done."
+            note, front, visit = "Done.", user32.GetForegroundWindow(), self.visit
             if tool == "click":
                 self.click(a, away, task)
             elif tool == "scroll":
@@ -810,6 +811,8 @@ class Hands:
         then = a.get("then", "text")
         time.sleep({"text": 0.35, "screenshot": 0.12}.get(then, 0.03))
         self.safety.check(task)
+        if tool != "open_app" and away and self.visit is visit and not self.safety.needs_look and self.target.owns(user32.GetForegroundWindow()):
+            bring_to_front(front)  # the app came up by itself, for example with a new dialog; the user was elsewhere
         if self.safety.needs_look:
             return {"text": note + " The user stepped in; call look before the next action."}
         if then == "nothing":
@@ -840,7 +843,7 @@ class Hands:
             self.safety.check(task)
             if self.safety.needs_look:
                 raise Failure(STEPPED_IN)
-            if not double and self.press_element(node):
+            if not double and self.press_element(node, away):
                 self.clicked = node
                 return
         if away:
@@ -851,9 +854,12 @@ class Hands:
         self.mouse(((r.left + r.right) // 2, (r.top + r.bottom) // 2), double, task)
         self.clicked = node
 
-    def press_element(self, node: Node) -> bool:
+    def press_element(self, node: Node, away: bool) -> bool:
         """Without the pointer, so it also works behind other windows. False if the element has no such action."""
         e = node.element
+        # Windows would bring the app to the front for a button of the old kind.
+        if away and "BUTTON" in (e.GetCachedPropertyValue(CLASS) or "").upper() and (handle := e.CurrentNativeWindowHandle):
+            return bool(user32.PostMessageW(handle, 0xF5, 0, 0))  # BM_CLICK
         if node.role in {"AXCheckBox"} and (p := self.pattern(e, TOGGLE, "Toggle")):
             p.Toggle()
         elif node.role in {"AXRadioButton", "AXTab"} and (p := self.pattern(e, SELECT, "SelectionItem")):
