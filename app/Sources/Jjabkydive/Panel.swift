@@ -34,9 +34,9 @@ class SoftPanel: NSPanel {
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        isOpaque = false  // the bubble is frosted glass with rounded corners
+        isOpaque = false  // the bubble is glass with rounded corners
         backgroundColor = .clear
-        appearance = NSAppearance(named: .aqua)  // light glass with dark text, also in dark mode
+        appearance = NSAppearance(named: .darkAqua)  // white text on clear glass, also in light mode
         hasShadow = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
@@ -226,28 +226,6 @@ final class Panels {
     }
 }
 
-/// Blurs what is behind the window. SwiftUI's materials turn flat while the window is not the active one, which it rarely is.
-private struct Glass: NSViewRepresentable {
-    let radius: CGFloat
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .popover
-        view.blendingMode = .behindWindow
-        view.state = .active
-        let mask = NSImage(size: NSSize(width: radius * 2 + 1, height: radius * 2 + 1), flipped: false) { [radius] in
-            NSBezierPath(roundedRect: $0, xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
-        mask.resizingMode = .stretch
-        view.maskImage = mask
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-}
-
 private struct Paper: ViewModifier {
     let radius: CGFloat
 
@@ -255,9 +233,10 @@ private struct Paper: ViewModifier {
         content
             .frame(width: SoftPanel.width)
             .frame(maxHeight: .infinity, alignment: .top)
-            .background(Color(red: 1, green: 0.98, blue: 0.96).opacity(0.35))  // keeps the text readable over a dark app
-            .background(Glass(radius: radius))
-            .clipShape(RoundedRectangle(cornerRadius: radius, style: .circular))
+            .shadow(color: .black.opacity(0.7), radius: 2)  // keeps the white text readable over a light app
+            .background(.black.opacity(0.12))  // also makes clicks land here; they fall through fully clear places
+            .clipShape(.rect(cornerRadius: radius))
+            .glassEffect(.clear, in: .rect(cornerRadius: radius))
             .ignoresSafeArea()
     }
 }
@@ -342,6 +321,7 @@ struct CommandInput: NSViewRepresentable {
         view.delegate = context.coordinator
         view.model = model
         view.font = .systemFont(ofSize: 15)
+        view.textColor = .labelColor
         view.drawsBackground = false
         view.isRichText = false
         view.allowsUndo = true
