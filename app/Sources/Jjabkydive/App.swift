@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu?.delegate = self
 
         view.onSend = { [weak self] in self?.send($0) }
+        view.onDraft = { [weak self] in self?.suggest($0) }
         view.onEscape = { [weak self] in self?.escape() }
         bridge.onMessage = { [weak self] in self?.receive($0) }
         bridge.onExit = { [weak self] in
@@ -122,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The box only ever holds the latest text. It stays while Claude works or waits for an answer.
     private func show(_ text: String) {
         answering = false
+        view.commands = ""  // above all, a question must never stay behind the list
         view.answer = text
         busy ? panels.showBox() : panels.linger()
     }
@@ -132,11 +134,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panels.showBox()
     }
 
-    private func send(_ text: String) {
-        if text == "/설정" {  // handled here, so it costs nothing and disturbs neither a task nor a question
-            // Not from here: an open menu holds up the key press until it closes.
-            return perform(#selector(openMenu), with: nil, afterDelay: 0, inModes: [.common])
+    // MARK: Commands. Handled here, so they cost nothing.
+
+    struct Command { let name, what: String; var model: String?; let run: (AppDelegate) -> Void }
+
+    static let commands = [
+        // Not at once: an open menu holds up the key press until it closes.
+        Command(name: "/설정", what: "설정 메뉴 (승인, 단축키, 자동 실행)") { $0.perform(#selector(openMenu), with: nil, afterDelay: 0, inModes: [.common]) },
+        Command(name: "/기록", what: "작업 기록 보기") { $0.openHistory() },
+        Command(name: "/다시", what: "마지막 답변 다시 보기") { $0.showAgain() },
+        Command(name: "/새대화", what: "새 대화 시작") { $0.newChat() },
+        Command(name: "/그리기", what: "화면에 그리기") { $0.toggleDrawing() },
+        Command(name: "/위치", what: "입력창을 처음 자리로") { $0.resetPlace() },
+        use("/소넷", "sonnet"), use("/오퍼스", "opus"), use("/하이쿠", "haiku"), use("/게임", "game"),
+        Command(name: "/종료", what: "Jjabkydive 끄기") { $0.quit() },
+    ]
+
+    private static func use(_ name: String, _ model: String) -> Command {
+        let title = models.first { $0.0 == model }!.1
+        return Command(name: name, what: "\(title) 모델 쓰기", model: model) {
+            UserDefaults.standard.set(model, forKey: "model")
+            $0.note("이제 \(title) 모델을 써.", 3)
         }
+    }
+
+    /// The commands that begin like this, or nil for text that is meant for Claude, such as a path.
+    static func matching(_ text: String) -> [Command]? {
+        guard text.hasPrefix("/"), !text.dropFirst().contains(where: { $0 == "/" || $0.isWhitespace }) else { return nil }
+        return commands.filter { $0.name.hasPrefix(text) }
+    }
+
+    /// All of them when none matches: a Korean letter that is still being typed matches nothing.
+    private func list(_ found: [Command]) -> String {
+        (found.isEmpty ? Self.commands : found).map { "\($0.name)  \($0.what)\($0.model == model ? " ✓" : "")" }.joined(separator: "\n")
+    }
+
+    private func suggest(_ draft: String) {
+        if approval == nil, let found = Self.matching(draft) {
+            view.commands = list(found)
+            panels.showBox()
+        } else if !view.commands.isEmpty {
+            view.commands = ""
+            if !busy, panels.box.isVisible { panels.linger(0.05) }  // a moment, for what may be shown next
+        }
+    }
+
+    /// In place of the answer for a moment, but never of a question.
+    private func note(_ text: String, _ seconds: TimeInterval) {
+        guard approval == nil else { return }
+        view.commands = text
+        guard busy else { return panels.linger(seconds) }
+        panels.showBox()
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [view] in if view.commands == text { view.commands = "" } }
+    }
+
+    /// False when the text is for Claude. An answer to a question is, unless it is exactly a command.
+    private func runCommand(_ text: String) -> Bool {
+        guard let found = Self.matching(text) else { return false }
+        if let command = found.first(where: { $0.name == text }) ?? (approval == nil && found.count == 1 ? found[0] : nil) {
+            command.run(self)
+        } else if approval == nil {
+            let all = list(found)
+            note(found.isEmpty ? "\(text) 명령은 없어.\n\n\(all)" : all, 12)
+        } else { return false }
+        return true
+    }
+
+    private func send(_ text: String) {
+        if runCommand(text) { return }
         view.answer = ""
         view.finished = false
         marks.clear()
@@ -502,7 +567,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openBar() { panels.openBar() }
     @objc private func openHistory() { panels.history.open() }
     @objc private func resetPlace() { panels.resetPlace() }
-    @objc private func showAgain() { if !busy, !view.answer.isEmpty { panels.linger() } }
+    @objc private func showAgain() {
+        guard !busy, !view.answer.isEmpty else { return }
+        view.commands = ""
+        panels.linger()
+    }
     @objc private func pickMode(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "mode") }
     @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "model") }
     @objc private func pickHotKey(_ item: NSMenuItem) {
@@ -533,6 +602,9 @@ func selfCheck() {
            "text already in its table cell is listed once")
     expect(AppDelegate.isPrivate("com.1password.1password") && AppDelegate.isPrivate("com.apple.Passwords") && !AppDelegate.isPrivate("com.google.Chrome"),
            "password apps are not sent along with a question")
+    let names = { AppDelegate.matching($0)?.map(\.name) }
+    expect(names("/")?.count == AppDelegate.commands.count && names("/설") == ["/설정"] && names("/없음") == []
+           && names("/Users/me") == nil && names("/설정 열어") == nil && names("안녕") == nil, "commands are told from text for Claude")
     let actions = Actions()
     actions.safety.begin(1)
     actions.safety.menuOpen = true

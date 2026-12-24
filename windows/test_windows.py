@@ -437,6 +437,29 @@ def live_app():
             app.open_menu = menu
             assert (app.task, len(app.agent.got)) == before and not app.busy
 
+            # "/" lists the commands, also without Claude, and leaves the last answer as it was.
+            shown, last = lambda: app.label.get("1.0", "end-1c"), app.answer
+            app.entry.insert("1.0", "/")
+            pump(lambda: all(name in shown() for name in W.COMMANDS), 5, "the list of commands")
+            app.entry.insert("end", "설")
+            pump(lambda: shown().startswith("/설정") and "/기록" not in shown(), 5, "the shorter list")
+            app.entry.delete("1.0", "end")
+            pump(lambda: not app.box.winfo_viewable(), 5, "the list going away")
+            app.send("/소넷")
+            pump(lambda: app.settings["model"] == "sonnet" and "Sonnet" in shown(), 5, "the model command")
+            app.send("/없음")
+            assert "없어" in shown() and "/종료" in shown()
+            app.approval = 7
+            app.write("question")
+            app.entry.insert("1.0", "/")
+            pump(lambda: app.draft == "/", 5, "the draft")
+            assert shown() == "question"
+            app.approval = None
+            app.entry.delete("1.0", "end")
+            pump(lambda: not app.draft, 5, "the empty draft")
+            assert (app.task, len(app.agent.got), app.answer) == (*before, last) and not app.busy
+            assert W.matching("/Users/me") is None and W.matching("/설정 열어") is None and W.matching("안녕") is None
+
             # The hot key.
             for vk, flags in ((0x11, 0), (0x10, 0), (0x20, 0), (0x20, 2), (0x10, 2), (0x11, 2)):
                 H.user32.keybd_event(vk, 1, flags, 0)

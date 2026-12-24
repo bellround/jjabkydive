@@ -28,8 +28,18 @@ PAPER, INK, FAINT, FONT = "#fffaf5", "#2b2724", "#8d8580", "Malgun Gothic"
 WIDTH = 360
 MODES = {"never": "묻지 않기", "once": "위험한 작업만 한 번", "risky": "위험한 동작마다", "every": "모든 동작마다"}
 MODELS = {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku", "game": "게임"}
+MODEL_COMMANDS = {"/소넷": "sonnet", "/오퍼스": "opus", "/하이쿠": "haiku", "/게임": "game"}
+COMMANDS = {"/설정": "설정 메뉴 (승인, 단축키, 자동 실행)", "/기록": "작업 기록 보기", "/다시": "마지막 답변 다시 보기", "/새대화": "새 대화 시작",
+            "/위치": "입력창을 처음 자리로", **{name: f"{MODELS[m]} 모델 쓰기" for name, m in MODEL_COMMANDS.items()}, "/종료": "Jjabkydive 끄기"}
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WM_HOTKEY, WM_REGISTER = 0x0312, 0x8001
+
+
+def matching(text: str) -> list[str] | None:
+    """The commands that begin like this, or None for text that is meant for Claude, such as a path."""
+    if not text.startswith("/") or "/" in text[1:] or len(text.split()) != 1:
+        return None
+    return [name for name in COMMANDS if name.startswith(text)]
 
 
 def hwnd_of(window) -> int:
@@ -138,6 +148,7 @@ class App:
         self.jobs, self.safety = queue.SimpleQueue(), hands.Safety()
         self.task, self.busy, self.approval, self.answer, self.usage = 0, False, None, "", ""
         self.answering = self.menu_wanted = False
+        self.status = self.listing = ""  # listing: commands shown in place of the answer
         self.last_user, self.hide_at, self.draft, self.windows = 0, 0.0, "", set()
         self.marks, self.history, self.drag = [], None, None
 
@@ -271,13 +282,14 @@ class App:
         self.place()
 
     def show(self, text: str):
-        self.answering, self.answer = False, text
+        self.answering, self.answer, self.listing = False, text, ""
         self.write(text)
         self.hide_at = 0 if self.busy else time.monotonic() + min(40, max(5, len(text) / 12))
 
     def work(self, status: str):
-        self.answering, self.hide_at = False, 0
-        self.write(self.answer, status)
+        self.answering, self.hide_at, self.status = False, 0, status
+        if not self.listing:
+            self.write(self.answer, status)
 
     def toggle(self):
         self.safety.input_seen()
@@ -342,7 +354,10 @@ class App:
 
     def on_edit(self, _=None):
         self.entry.edit_modified(False)
-        self.draft = self.entry.get("1.0", "end-1c").strip()
+        draft = self.entry.get("1.0", "end-1c").strip()
+        if draft != self.draft:
+            self.draft = draft
+            self.suggest()
         self.hint.place_forget() if self.entry.get("1.0", "end-1c") else self.hint.place(x=17, y=12)
         self.place()
 
@@ -353,13 +368,63 @@ class App:
         if text:
             self.entry.delete("1.0", "end")
             self.draft = ""
+            self.suggest()
             self.send(text)
         return "break"
 
+    # Commands are handled here, so they cost nothing.
+
+    def commands(self, found: list[str]) -> str:
+        """All of them when none matches: a Korean letter that is still being typed matches nothing."""
+        return "\n".join(f"{name}  {COMMANDS[name]}{' ✓' if MODEL_COMMANDS.get(name) == self.settings['model'] else ''}" for name in found or COMMANDS)
+
+    def suggest(self):
+        found = matching(self.draft)
+        if self.approval is None and found is not None:
+            self.listing, self.hide_at = self.commands(found), 0
+            self.write(self.listing)
+        else:
+            self.unlist()
+
+    def unlist(self):
+        if self.listing:
+            self.listing = ""
+            if self.busy:
+                self.write(self.answer, "" if self.answering else self.status)
+            else:
+                self.hide_at = 0
+                self.box.withdraw()
+
+    def note(self, text: str, seconds: float):
+        """In place of the answer for a moment, but never of a question."""
+        if self.approval is None:
+            self.listing = text
+            self.write(text)
+            if self.busy:
+                self.root.after(round(seconds * 1000), lambda: self.unlist() if self.listing == text else None)
+            else:
+                self.hide_at = time.monotonic() + seconds
+
+    def run_command(self, name: str):
+        if name in MODEL_COMMANDS:
+            self.set("model", MODEL_COMMANDS[name])
+            self.note(f"이제 {MODELS[MODEL_COMMANDS[name]]} 모델을 써.", 3)
+        elif name == "/다시":
+            if self.answer and not self.busy:
+                self.show(self.answer)
+        else:
+            {"/설정": self.open_menu, "/기록": self.open_history, "/새대화": self.new_chat, "/위치": self.reset_place, "/종료": self.quit}[name]()
+
     def send(self, text: str):
-        if text == "/설정":  # handled here, so it costs nothing and disturbs neither a task nor a question
-            self.root.after(10, self.open_menu)
-            return
+        found = matching(text)
+        if found is not None:
+            name = text if text in found else found[0] if len(found) == 1 and self.approval is None else None
+            if name:
+                self.root.after(10, lambda: self.run_command(name))
+                return
+            if self.approval is None:
+                self.note(("" if found else f"{text} 명령은 없어.\n\n") + self.commands(found), 12)
+                return
         self.answer = ""
         self.clear_marks()
         if self.approval is not None:
@@ -429,7 +494,8 @@ class App:
         if kind == "delta":
             if self.answering:
                 self.answer += text
-                self.write(self.answer)
+                if not self.listing:
+                    self.write(self.answer)
             elif text.strip("\n"):
                 self.show(text)
                 self.answering = True

@@ -2,13 +2,15 @@ import AppKit
 import SwiftUI
 
 final class PanelModel: ObservableObject {
-    @Published var draft = ""
+    @Published var draft = "" { didSet { if draft != oldValue { onDraft(draft) } } }
     @Published var answer = ""
+    @Published var commands = ""  // shown in place of the answer, which stays as it is
     @Published var status = ""
     @Published var drawing = false
     @Published var asking = false  // the answer is an approval question
     @Published var finished = false  // a finished answer is read from the top
     var onSend: (String) -> Void = { _ in }
+    var onDraft: (String) -> Void = { _ in }
     var onEscape: () -> Void = {}
 }
 
@@ -270,17 +272,18 @@ struct AnswerView: View {
     let onHeight: (CGFloat) -> Void
     @State private var overflows = false
 
-    private var fromTop: Bool { model.finished || model.asking }
+    private var fromTop: Bool { model.finished || model.asking || !model.commands.isEmpty }
+    private var text: String { model.commands.isEmpty ? model.answer : model.commands }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    if !model.answer.isEmpty {
-                        Text(model.answer).font(.system(size: 14)).lineSpacing(3)
+                    if !text.isEmpty {
+                        Text(text).font(.system(size: 14)).lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if !model.status.isEmpty {
+                    if !model.status.isEmpty && model.commands.isEmpty {
                         Text(model.status + "…").font(.system(size: 13)).foregroundStyle(.secondary)
                     }
                 }
