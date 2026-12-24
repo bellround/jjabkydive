@@ -2,7 +2,11 @@
 name = "jjabkydive-agent"
 version = "0.1.0"
 requires-python = ">=3.13,<3.14"
-dependencies = ["claude-agent-sdk>=0.2.204"]
+dependencies = [
+    "claude-agent-sdk>=0.2.204",
+    "comtypes>=1.4; sys_platform == 'win32'",
+    "pillow>=11; sys_platform == 'win32'",
+]
 
 [tool.uv]
 package = false

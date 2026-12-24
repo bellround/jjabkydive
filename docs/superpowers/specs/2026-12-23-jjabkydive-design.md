@@ -50,8 +50,21 @@ Swift 앱 (메뉴바 상주)                         Python 에이전트 (자식
 | `agent/test_agent.py` | 승인 검사와 메시지 처리 테스트 |
 | `agent/pyproject.toml` | `claude-agent-sdk` 하나. uv + Python 3.13 |
 | `build.sh` | 빌드, `.app` 생성, 서명 |
+| `windows/app.py` | Windows용 입력창, 답변 박스, 단축키, `Esc`, 설정 (Tk) |
+| `windows/hands.py` | Windows용 화면 읽기와 조작 (UI Automation, SendInput) |
+| `windows/test_windows.py`, `form.ps1` | 논리 테스트(어디서나)와 실제 창 테스트(Windows) |
+| `.github/workflows/windows.yml` | GitHub의 Windows에서 위 테스트 실행 |
 
 Xcode 없이 Command Line Tools만 있어서 SwiftPM + 스크립트로 `.app`을 만든다. 맥에 이미 있는 서명 인증서를 쓴다. 임시 서명은 재빌드할 때마다 권한이 풀릴 수 있다.
+
+## Windows
+
+Swift 부분만 Python으로 다시 만들고 `agent.py`는 같이 쓴다. 프로세스가 하나라 stdin·stdout 대신 함수로 부르고, 메시지 형식은 같다. 승인, 화면 버전, 개입, `Esc` 규칙도 같다.
+
+- 스레드 4개: Tk(화면), 입력 감시(훅과 단축키), `agent.py`(asyncio), 다른 앱 조작(UI Automation 객체는 만든 스레드에서만 쓴다). `Esc`는 감시 스레드가 바로 조작을 막는다.
+- 트리는 한 번의 호출로 통째로 받는다. 요소마다 물으면 느리다.
+- 앱이 보낸 입력은 `dwExtraInfo` 표시로 구분해 사용자 개입으로 세지 않는다.
+- 뺀 것: 그려서 물어보기, 캘린더, 트레이 아이콘(설정은 입력창 오른쪽 클릭).
 
 ## 핵심 설계
 

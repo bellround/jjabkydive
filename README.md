@@ -1,8 +1,8 @@
 # jjabkydive
 
-> **주의:** 이 앱은 Claude가 화면을 읽고 직접 클릭하고 입력하게 한다. 기본 설정은 "묻지 않기"라서 전송이나 삭제도 확인 없이 실행될 수 있고, 질문할 때마다 앞에 있는 창의 글이 Claude로 같이 전송된다(비밀번호 관리 앱과 비밀번호 칸은 제외). 웹페이지나 메시지에 숨은 지시에 속을 위험도 있다. 혼자 쓰려고 만든 앱이니, 쓰려면 메뉴바 > 승인에서 "모든 동작마다"로 바꾸고 시작하는 걸 권한다.
+> **주의:** 이 앱은 Claude가 화면을 읽고 직접 클릭하고 입력하게 한다. 기본 설정은 "묻지 않기"라서 전송이나 삭제도 확인 없이 실행될 수 있고, 질문할 때마다 앞에 있는 창의 글이 Claude로 같이 전송된다(비밀번호 관리 앱과 비밀번호 칸은 제외). 웹페이지나 메시지에 숨은 지시에 속을 위험도 있다. 혼자 쓰려고 만든 앱이니, 쓰려면 메뉴바 > 승인(Windows는 입력창 오른쪽 클릭 > 승인)에서 "모든 동작마다"로 바꾸고 시작하는 걸 권한다.
 
-지금 보고 있는 맥 화면에서 바로 Claude에게 일을 시키는 개인용 앱. 화면 오른쪽 위 입력창에 명령하면 Claude가 현재 앱을 읽고 답하거나, 직접 클릭·입력한다. 답은 입력창 아래 네모 박스에 잠깐 떴다가 사라진다.
+지금 보고 있는 화면에서 바로 Claude에게 일을 시키는 개인용 앱. 맥용이고, [Windows용](#windows)도 있다. Windows 설명이 따로 없는 곳은 맥 기준이다. 화면 오른쪽 위 입력창에 명령하면 Claude가 현재 앱을 읽고 답하거나, 직접 클릭·입력한다. 답은 입력창 아래 네모 박스에 잠깐 떴다가 사라진다.
 
 API 키를 쓰지 않는다. 이 맥에 로그인된 Claude Code의 요금제 한도를 쓰며, Claude Code와 한도를 나눠 쓴다. 본인만 사용할 것. 내 로그인으로 다른 사람에게 제공하는 것은 [허용되지 않는다](https://code.claude.com/docs/en/legal-and-compliance).
 
@@ -22,6 +22,31 @@ open build/Jjabkydive.app
 - **화면 및 시스템 오디오 녹음**: 스크린샷(오디오는 쓰지 않음)
 
 로그인할 때 자동으로 켜진다. 메뉴바 > "로그인할 때 자동 실행"에서 끌 수 있다. 앱 폴더를 옮겼다면 껐다가 다시 켠다.
+
+## Windows
+
+> 자동 테스트용 창으로만 확인하는 단계다. 실제 앱(Teams, Discord 등)에서는 아직 써보지 않았다.
+
+필요한 것: Windows 11, [uv](https://docs.astral.sh/uv/getting-started/installation/), [Claude Code](https://code.claude.com/docs/en/setup)(`%USERPROFILE%\.local\bin\claude.exe`)
+
+PowerShell에서 설치하고 요금제 계정으로 로그인한다.
+
+```powershell
+irm https://astral.sh/uv/install.ps1 | iex
+irm https://claude.ai/install.ps1 | iex
+claude auth login
+```
+
+이 저장소를 내려받아 `windows\start.cmd`를 더블클릭한다. 처음에는 필요한 것을 내려받느라 조금 걸린다.
+
+맥과 다른 점:
+
+- 입력창은 `Ctrl+Shift+Space`로 열고 숨긴다. 설정, 작업 기록, 종료는 입력창을 **오른쪽 클릭**하면 나온다.
+- 자동 실행은 꺼져 있다. 오른쪽 클릭 메뉴에서 켠다.
+- 작업 기록과 `agent.log`는 `%LOCALAPPDATA%\jjabkydive`에 있다.
+- 화면에 직접 그려서 물어보기와 캘린더에 일정 한꺼번에 넣기는 없다.
+- 관리자 권한으로 실행한 앱은 읽거나 조작하지 못한다.
+- 뒤에서는 버튼 누르기, 글 입력, 스크롤이 되고, 키 입력은 앱을 잠깐 앞으로 꺼내야 한다.
 
 ## 사용
 
@@ -112,6 +137,7 @@ open build/Jjabkydive.app
 ```bash
 cd agent && uv run test_agent.py                              # 승인 검사
 build/Jjabkydive.app/Contents/MacOS/Jjabkydive --self-check   # 좌표, 화면 버전, 중지
+uv run --project agent windows/test_windows.py                # Windows용. Windows에서는 실제 창도 조작하니 손을 떼고 실행
 ```
 
 문제가 생기면 `~/Library/Application Support/jjabkydive/agent.log`를 본다. 설계는 [docs](docs/superpowers/specs/2026-12-23-jjabkydive-design.md)에 있다.

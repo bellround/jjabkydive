@@ -1,0 +1,29 @@
+name: Windows
+on:
+  push:
+    paths: [agent/**, windows/**, .github/workflows/windows.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [form, browser, app]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --project agent --frozen
+      - if: matrix.part == 'form'
+        run: uv run --project agent --frozen agent/test_agent.py
+      - run: uv run --project agent --frozen windows/test_windows.py ${{ matrix.part }}
+      - if: always() && matrix.part == 'app'
+        uses: actions/upload-artifact@v4
+        with:
+          name: picture
+          path: windows-app.png
+          if-no-files-found: ignore
