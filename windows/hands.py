@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from ctypes import wintypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 MARK = 0x6A6A6162  # marks our own input, so the hooks can ignore it
 EDITABLE = {"AXTextField", "AXTextArea", "AXComboBox"}
@@ -493,12 +493,12 @@ class Hands:
             raise Failure("There is no target app. Open one with open_app.")
         front = user32.GetAncestor(user32.GetForegroundWindow(), 2)
         if front != app.hwnd and app.owns(front) and user32.IsWindowVisible(front):
-            app = App(front, app.pid, app.exe, app.name)
+            app = replace(app, hwnd=front)
         elif not user32.IsWindow(app.hwnd):
             other = next((h for h in windows() if not app.shared and pid_of(h) == app.pid), None)
             if other is None:
                 raise Failure("The target app is not running, or has no open window.")
-            app = App(other, app.pid, app.exe, app.name)
+            app = replace(app, hwnd=other)
         self.target, self.safety.target = app, app.hwnd
         return app
 

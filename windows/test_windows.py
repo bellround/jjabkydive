@@ -225,6 +225,7 @@ def live_form(d: Driver):
             assert H.user32.GetForegroundWindow() == paint
             d("press_keys", keys=["ctrl+a", "delete"], visit=True)
             assert H.user32.GetForegroundWindow() == form
+            assert d.hands.require_target().info["bundle"].endswith("powershell.exe")
             d.hands.return_to_user(1)
             assert H.user32.GetForegroundWindow() == paint
             print("ok live: reading, typing and clicking behind another app, a visit and the way back")
