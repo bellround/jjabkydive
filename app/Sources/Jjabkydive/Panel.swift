@@ -37,13 +37,15 @@ class SoftPanel: NSPanel {
         isOpaque = false  // the bubble is glass with rounded corners
         backgroundColor = .clear
         appearance = NSAppearance(named: .darkAqua)  // white text on clear glass, also in light mode
-        hasShadow = true
+        hasShadow = false  // it draws a thin line around the glass
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
     }
 
     override var canBecomeKey: Bool { takesKeys }
     override var canBecomeMain: Bool { false }
+    /// macOS makes glass cloudy in windows without the keyboard. Not a documented name; if it goes away, that comes back and nothing else breaks.
+    @objc var hasKeyAppearance: Bool { true }
 
     func fill<Content: View>(_ view: Content) {
         let host = NSHostingView(rootView: view)
@@ -235,8 +237,10 @@ private struct Paper: ViewModifier {
             .frame(maxHeight: .infinity, alignment: .top)
             .shadow(color: .black.opacity(0.7), radius: 2)  // keeps the white text readable over a light app
             .background(.black.opacity(0.12))  // also makes clicks land here; they fall through fully clear places
+            .background {  // a little larger than the bubble, so the bright line on its edge is cut off
+                Color.clear.glassEffect(.clear, in: .rect(cornerRadius: radius + 2)).padding(-2)
+            }
             .clipShape(.rect(cornerRadius: radius))
-            .glassEffect(.clear, in: .rect(cornerRadius: radius))
             .ignoresSafeArea()
     }
 }
