@@ -23,7 +23,11 @@ NEEDS_FRONT = ("This only works with the app in front, and the user is in anothe
                "then look and go on; the user gets their app back when you are done.")
 # IDEs count as terminals everywhere, since their editor and built-in terminal can't be told apart reliably.
 TERMINALS = ("windowsterminal", "cmd.", "powershell", "pwsh", "conhost", "openconsole", "alacritty", "wezterm", "putty", "mintty", "warp", "code",
-             "cursor", "windsurf", "vscodium", "devenv", "idea", "pycharm", "webstorm", "clion", "goland", "rider", "studio64", "zed")
+             "cursor", "windsurf", "vscodium", "devenv", "idea", "pycharm", "webstorm", "clion", "goland", "rider", "studio64", "zed", "phpstorm", "rubymine",
+             "rustrover", "datagrip", "dataspell", "fleet", "positron", "trae", "kiro", "antigravity", "tabby", "hyper", "kitty", "mobaxterm", "conemu",
+             "securecrt", "xshell", "rio", "ghostty", "bash", "wsl", "ubuntu", "debian")
+# A console window belongs to the program running in it, such as python.exe, so the kind of window counts too.
+TERMINAL_WINDOWS = {"consolewindowclass", "cascadia_hosting_window_class", "pseudoconsolewindow", "virtualconsoleclass", "mintty", "putty"}
 PRIVATE = ("password", "keychain", "bitwarden", "lastpass", "dashlane", "keepass", "enpass", "authenticator", "authy")
 
 
@@ -204,8 +208,9 @@ def key_code(key: str) -> int:
     return VK[key]
 
 
-def is_terminal(exe: str) -> bool:
-    return exe.lower().startswith(TERMINALS)
+def is_terminal(exe: str, kind: str = "") -> bool:
+    """A program Windows does not name counts as one."""
+    return not exe or exe.lower().startswith(TERMINALS) or kind.lower() in TERMINAL_WINDOWS
 
 
 def is_private(name: str) -> bool:
@@ -383,6 +388,7 @@ class App:
     pid: int
     exe: str  # file name
     name: str
+    path: str = ""
 
     @property
     def shared(self) -> bool:
@@ -394,7 +400,12 @@ class App:
 
     @property
     def info(self) -> dict:
-        return {"name": self.name, "bundle": self.exe.lower()}
+        """An approval is for one `bundle`: the full path, or the window where that says nothing about the app."""
+        return {"name": self.name, "bundle": f"window:{self.hwnd}" if self.shared or not self.path else self.path.lower()}
+
+    @property
+    def terminal(self) -> bool:
+        return is_terminal(self.exe, window_class(self.hwnd))
 
 
 def app_of(hwnd) -> App | None:
@@ -404,7 +415,7 @@ def app_of(hwnd) -> App | None:
     path = exe_of(pid)
     exe = os.path.basename(path)
     name = title(hwnd) if exe.lower() == "applicationframehost.exe" else product(path) or exe.rsplit(".", 1)[0]
-    return App(hwnd, pid, exe, name or "?")
+    return App(hwnd, pid, exe, name or "?", path)
 
 
 def windows() -> list[int]:
@@ -699,8 +710,12 @@ class Hands:
         focus = self.focused()
         if same and (focus.key if focus else None) != self.described:
             raise Failure("The keyboard focus moved just now. Nothing was typed. Call look and try again.")
-        if focus and not secret_allowed and focus.element.CachedIsPassword:
-            raise Failure("This is a password field. The user has to type it.")
+        if not secret_allowed:
+            if not focus:
+                raise Failure("Windows does not say where the keyboard is, so it could be a password field. Click the field first.")
+            if focus.element.CachedIsPassword:
+                raise Failure("This is a password field. The user has to type it.")
+        self.described = focus.key if focus else None
 
     # --- the only entry ---
 
@@ -746,7 +761,7 @@ class Hands:
         if a["tool"] == "open_app":
             return {"app": self.find(a["app"])[0]}
         app = self.require_target()
-        info = {"app": app.info, "terminal": is_terminal(app.exe)}
+        info = {"app": app.info, "terminal": app.terminal}
         if a["tool"] == "click" and "element" in a:
             node = self.versions.node(a["element"])
             info["element"] = {"role": node.role, "label": node.label}
@@ -910,8 +925,8 @@ class Hands:
     # --- typing ---
 
     def type_text(self, a: dict, away: bool, task: int):
-        text = a["text"].replace("\r\n", "\n")
-        if "\n" in text and is_terminal(self.require_target().exe):
+        text = a["text"].replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" in text and self.require_target().terminal:
             raise Failure("Line breaks would run commands in a terminal or code editor. Type one line at a time without them.")
         if away:
             if self.set_value(text, task):
@@ -922,8 +937,6 @@ class Hands:
         # As characters, not keys: the input language does not matter and the clipboard stays the user's.
         for start in range(0, len(text), 40):
             self.require_focus(task, same=start > 0)
-            if start == 0:
-                self.described = (lambda f: f.key if f else None)(self.focused())
             events = []
             for character in text[start:start + 40]:
                 if character == "\n":  # Enter alone would send a message in many apps

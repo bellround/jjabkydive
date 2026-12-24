@@ -244,6 +244,8 @@ def risks(name: str, args: dict, info: dict) -> list[tuple[str, str]]:
             # cmd+down opens files in Finder; only inside text do these just move the cursor.
             moves = key in MOVE_KEYS and (WINDOWS or "ctrl" not in mods) and (in_text or mods == {"shift"})
             safe = args["key"] in SAFE_COMBOS or moves
+            if WINDOWS and terminal and "ctrl" in mods:
+                safe = False  # ctrl+c, ctrl+z and others stop or change what runs there
         else:
             safe = len(key) > 1 or in_text  # a bare letter outside a text field is a shortcut
         return [] if safe and not flagged else [("key", args["key"])]
@@ -257,8 +259,8 @@ def risks(name: str, args: dict, info: dict) -> list[tuple[str, str]]:
     if name == "type_text":
         if info.get("terminal") and NEWLINE.search(args["text"]):
             return [("terminal_newline", "")]
-        if info.get("away") and NEWLINE.search(args["text"]):
-            return [("enter", "")]  # in the background a line break may have to be typed as shift+enter
+        if (WINDOWS or info.get("away")) and NEWLINE.search(args["text"]):
+            return [("enter", "")]  # there a line break may have to be typed as shift+enter
         return [("type_text", "")] if flagged else []
     return []
 

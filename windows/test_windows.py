@@ -73,8 +73,21 @@ def test_names():
     assert H.best_match("google chrome", apps) == 1 and H.best_match("Chrome", apps) == 1 and H.best_match("teams", apps) == 2
     assert H.best_match("notion", apps) is None and H.best_match("", apps) is None
     assert H.is_terminal("WindowsTerminal.exe") and H.is_terminal("Code.exe") and not H.is_terminal("chrome.exe")
+    assert H.is_terminal("") and H.is_terminal("python.exe", "ConsoleWindowClass") and not H.is_terminal("chrome.exe", "Chrome_WidgetWin_1")
     assert H.is_private("1Password") and not H.is_private("Google Chrome")
     assert H.key_code("a") == 0x41 and H.key_code("enter") == 13 and "Unknown" in fails(H.key_code, "가")
+
+
+def test_risks():
+    import agent as core
+    before, core.WINDOWS = core.WINDOWS, True
+    try:
+        field = {"element": {"role": "AXTextField", "label": "x"}}
+        combo = core.canonical_key("cmd+c")
+        assert combo == "ctrl+c" and core.risks("press_key", {"key": combo}, {**field, "terminal": True}) == [("key", "ctrl+c")]
+        assert core.risks("type_text", {"text": "a\nb"}, field) == [("enter", "")] and not core.risks("type_text", {"text": "a"}, field)
+    finally:
+        core.WINDOWS = before
 
 
 def test_safety():
