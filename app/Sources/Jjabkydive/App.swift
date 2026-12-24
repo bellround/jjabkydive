@@ -133,6 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func send(_ text: String) {
+        if text == "/설정" {  // handled here, so it costs nothing and disturbs neither a task nor a question
+            // Not from here: an open menu holds up the key press until it closes.
+            return perform(#selector(openMenu), with: nil, afterDelay: 0, inModes: [.common])
+        }
         view.answer = ""
         view.finished = false
         marks.clear()
@@ -396,7 +400,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func openMenu() { if !busy { item.button?.performClick(nil) } }
+    /// Below the bar, where the user is looking; the icon in the menu bar may be hidden.
+    @objc private func openMenu() {
+        let bar = panels.bar.frame
+        item.menu?.popUp(positioning: nil, at: NSPoint(x: bar.minX + 20, y: bar.minY - 6), in: nil)
+    }
 
     // MARK: Watching the user's own input
 

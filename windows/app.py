@@ -357,6 +357,9 @@ class App:
         return "break"
 
     def send(self, text: str):
+        if text == "/설정":  # handled here, so it costs nothing and disturbs neither a task nor a question
+            self.root.after(10, self.open_menu)
+            return
         self.answer = ""
         self.clear_marks()
         if self.approval is not None:

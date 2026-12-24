@@ -357,6 +357,14 @@ def live_app():
             pump(lambda: not app.busy, 5, "Esc")
             assert app.answer == "멈췄어." and any(m["type"] == "stop" for m in app.agent.got)
 
+            # The settings open without Claude.
+            opened, menu, before = [], app.open_menu, (app.task, len(app.agent.got))
+            app.open_menu = lambda: opened.append(1)
+            app.send("/설정")
+            pump(lambda: opened, 5, "the settings")
+            app.open_menu = menu
+            assert (app.task, len(app.agent.got)) == before and not app.busy
+
             # The hot key.
             for vk, flags in ((0x11, 0), (0x10, 0), (0x20, 0), (0x20, 2), (0x10, 2), (0x11, 2)):
                 H.user32.keybd_event(vk, 1, flags, 0)
