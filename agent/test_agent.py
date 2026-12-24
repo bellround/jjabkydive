@@ -110,7 +110,7 @@ async def test_plan_button_label_must_match():
 
 async def test_risky_mode():
     s = Swift("risky", [YES, NO, {"rejected": True}])
-    await s.agent.act("type_text", {"text": "a\nb"})
+    await s.agent.act("type_text", {"text": "a" if A.WINDOWS else "a\nb"})  # Windows types line breaks as shift+enter and asks
     assert not s.questions
     await s.agent.act("press_key", {"key": "enter"})
     assert s.questions == ["Discord에서 Enter 누르기. 진행할까?"]
@@ -206,7 +206,7 @@ def test_risks():
         assert kind("press_key", {"key": key}, {}) == ["delete"], key
     assert kind("press_key", {"key": "space"}, button("전송")) == ["button"]
     assert kind("press_key", {"key": "space"}, {}) == ["coordinate_click"] and kind("press_key", {"key": "space"}, text) == []
-    for key in ("cmd+q", "cmd+s", "cmd+shift+d", "ctrl+c", "ctrl+d", "ctrl+up", "cmd+space"):
+    for key in ("cmd+q", "cmd+s", "cmd+shift+d", "ctrl+d", "cmd+space", *(() if A.WINDOWS else ("ctrl+c", "ctrl+up"))):
         assert kind("press_key", {"key": key}, text) == ["key"], key
     for key in ("tab", "escape", "down", "shift+left", "shift+cmd+Z", "cmd+shift+z"):
         assert kind("press_key", {"key": key}, {}) == [], key
@@ -371,7 +371,7 @@ async def test_own_settings():
 
 async def test_record():
     with tempfile.TemporaryDirectory() as folder:
-        s = Swift("risky", [{"rejected": True}], element={"role": "AXTextArea", "label": "메모"})
+        s = Swift("risky", [*([YES] if A.WINDOWS else []), {"rejected": True}], element={"role": "AXTextArea", "label": "메모"})
         s.agent.history = Path(folder) / "history"
         s.agent.history.mkdir()
         (s.agent.history / "2020-01-01.jsonl").write_text("old")
@@ -379,9 +379,9 @@ async def test_record():
         await s.agent.steps({"steps": [{"element": "1", "text": "안녕\n둘째"}]})
         await refused(s.agent.act("press_key", {"key": "enter"}))
         [file] = s.agent.history.glob("*.jsonl")  # the old one is gone
-        assert file.stem == time.strftime("%Y-%m-%d") and stat.S_IMODE(file.stat().st_mode) == 0o600
+        assert file.stem == time.strftime("%Y-%m-%d") and (A.WINDOWS or stat.S_IMODE(file.stat().st_mode) == 0o600)
         assert (s.agent.history / "notes.txt").exists()
-        lines = [json.loads(line) for line in file.read_text().splitlines()]
+        lines = [json.loads(line) for line in file.read_text("utf-8").splitlines()]
         assert [(e["kind"], e["text"]) for e in lines] == [
             ("did", "Discord에서 '메모' 누르기"), ("did", "Discord에 입력: 안녕\n둘째"),
             ("refused", "Discord에서 키 1개 누르기 (실행 안 함)")]
@@ -394,9 +394,9 @@ async def test_record():
         s.agent.mode, s.agent.call = "never", refuse
         for name, args in (("type_text", {"text": "hunter2"}), ("press_keys", {"keys": list("hunter2")}), ("press_key", {"key": "h"})):
             await refused(s.agent.act(name, args))
-        text = file.read_text()
+        text = file.read_text("utf-8")
         assert "hunter2" not in text and "h, u" not in text and "글 7자 입력 (끝까지 못 함)" in text and "키 7개" in text
-        s.agent.history = Path("/dev/null/x")
+        s.agent.history = file / "x"
         s.agent.record("did", "a")  # not being able to write must not stop anything
 
 
@@ -426,7 +426,7 @@ async def test_answers_are_recorded():
             await s.agent.handle({"type": "ask", "task": task, "text": "인사해", "approval": "never"})
             await s.agent.running
         [file] = Path(folder).iterdir()
-        entries = [(e["kind"], e["text"]) for e in map(json.loads, file.read_text().splitlines())]
+        entries = [(e["kind"], e["text"]) for e in map(json.loads, file.read_text("utf-8").splitlines())]
         assert [json.loads(text).keys() >= {"all"} for kind, text in entries if kind == "time"] == [True, True]
         kinds = [e for e in entries if e[0] != "time"]
         assert kinds == [("ask", "인사해"), ("said", "안녕"), ("ask", "인사해"), ("said", "안녕"), ("error", "끊김")], kinds
