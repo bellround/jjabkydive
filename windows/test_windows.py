@@ -259,21 +259,26 @@ def live_browser(d: Driver):
             d.hands.set_target(H.app_of(page_window))
             screen = wait(lambda: (lambda s: s if "편집기" in s else None)(d("look")["screen"]), 20, "the page")
             print(screen[:1500])
+
+            def shows(*texts):
+                """Chrome may tell about a change late on a slow machine."""
+                return wait(lambda: (lambda s: s if all(t in s for t in texts) else None)(d("look")["screen"]), 10, f"{texts} on the page")
+
             for name, text in (("이름", "한글 abc"), ("메모", "가\n나"), ("편집기", "편집 👋")):
                 d("click", element=ids(screen, name)[0], then="nothing")
                 wait(lambda: d.hands.is_on_clicked(d.hands.focused()), 3, f"focus on {name}")
-                screen = d("type_text", text=text)["screen"]
-            screen = d("click", element=ids(screen, "저장")[0])["screen"]
-            assert "결과 한글 abc | 가" in screen and "편집 👋" in screen, screen
+                d("type_text", text=text)
+                screen = shows(text.replace("\n", "⏎"))
+            d("click", element=ids(screen, "저장")[0])
+            screen = shows("결과 한글 abc | 가", "| 편집 👋")
             d("click", element=ids(screen, "이름")[0], then="nothing")
             wait(lambda: d.hands.is_on_clicked(d.hands.focused()), 3, "focus on 이름")
             d("press_keys", keys=["ctrl+a"], then="nothing")
-            screen = d("type_text", text="새 이름")["screen"]
-            screen = d("click", element=ids(screen, "저장")[0])["screen"]
-            assert "결과 새 이름 | 가" in screen, screen
-            before = screen
-            screen = d("scroll", direction="down", amount=100)["screen"]
-            assert screen != before
+            d("type_text", text="새 이름")
+            d("click", element=ids(shows('value="새 이름"'), "저장")[0])
+            before = shows("결과 새 이름 | 가")
+            d("scroll", direction="down", amount=100)
+            wait(lambda: d("look")["screen"] != before, 10, "scrolling")
             print("ok live: browser page")
         finally:
             subprocess.run(["taskkill", "/f", "/t", "/pid", str(process.pid)], capture_output=True)
