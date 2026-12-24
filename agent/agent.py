@@ -1105,6 +1105,13 @@ def compiled(text: str, names: set[str]):
         raise Refused(f"Cannot read the condition {text!r}.") from None
 
 
+def start_keys(args: dict) -> list[str]:
+    keys = check_keys({"keys": args["start"]})["keys"] if args.get("start") else []
+    if any("+" in k for k in keys):
+        raise Refused("start takes single keys, without cmd, ctrl, alt or shift.")
+    return keys
+
+
 def check_play(args: dict) -> dict:
     """What the app needs to play by itself. Without rules it goes on with the ones it has."""
     seconds = args.get("seconds", 10)
@@ -1145,7 +1152,7 @@ def check_play(args: dict) -> dict:
             if not (rule["click"] in names if isinstance(rule["click"], str) else len(rule["click"]) == 2):
                 raise Refused("click is the name of a thing or [x, y].")
         rules.append(new)
-    start = check_keys({"keys": args["start"]})["keys"] if args.get("start") else []
+    start = start_keys(args)
     return {"version": args["version"], "seconds": seconds, "things": things, "rules": rules, "start": start,
             **({"until": compiled(args["until"], names)} if args.get("until") else {})}
 
@@ -1165,7 +1172,7 @@ def check_blocks(args: dict) -> dict:
     if any("+" in k for k in keys):
         raise Refused("Only single keys, without cmd, ctrl, alt or shift.")
     return {"version": args["version"], "seconds": seconds, "board": args["board"], "empty": args["empty"], "columns": columns, "rows": rows,
-            "keys": keys, "start": check_keys({"keys": args["start"]})["keys"] if args.get("start") else []}
+            "keys": keys, "start": start_keys(args)}
 
 
 class Stacker:

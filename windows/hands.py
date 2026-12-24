@@ -862,16 +862,35 @@ class Hands:
                 raise Failure(STALE)
             self.require_front(task)
             width, height = round(shot.width), round(shot.height)
+            hwnd = self.require_target().hwnd
+            place = left, top, right, bottom = frame(hwnd)
+            if not (left <= shot.left and top <= shot.top and shot.left + shot.width <= right + 1 and shot.top + shot.height <= bottom + 1):
+                raise Failure("The window has moved. Take a new screenshot.")
+
+            def guard():
+                self.require_front(task)
+                if self.require_target().hwnd != hwnd or frame(hwnd) != place:
+                    raise Failure("The window has moved. Take a new screenshot.")
 
             def grab():
                 image = self.print_window(None, width, height, (round(shot.left), round(shot.top)))
                 return image if image.size == shot.pixels else image.resize(shot.pixels)
 
+            joined = []
+
             def do(what, key):
                 if what == "click":
+                    guard()
                     self.mouse(shot.point(*key), False, task)
                 elif what == "down":
-                    self.require_front(task)
+                    guard()
+                    if not joined:  # UI Automation, on the player's own thread
+                        import comtypes
+                        comtypes.CoInitializeEx(0)
+                        joined.append(True)
+                    focus = self.focused()
+                    if focus and focus.element.CachedIsPassword:
+                        raise Failure("This is a password field. The user has to type it.")
                     send([key_event(key_code(key), False, key in EXTENDED)])
                 else:
                     send([key_event(key_code(key), True, key in EXTENDED)])
@@ -879,7 +898,7 @@ class Hands:
             if self.player:
                 self.player.stop()
             try:
-                self.player = reflex.Player(a, seen, grab, do, lambda: self.require_front(task))
+                self.player = reflex.Player(a, seen, grab, do, guard)
             except ValueError as e:
                 self.player = None
                 raise Failure(str(e)) from None

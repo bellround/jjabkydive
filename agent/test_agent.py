@@ -240,7 +240,7 @@ def test_play():
     assert "enter, space, left" in A.describe("play", plan, {"app": DISCORD})
     code = ["__import__('os').system('x')", "me.__class__", "me.left.real", "open", "[1]", "'a'", "me.left ** 9", "(lambda: 1)()", "x.left < 1", "me.left if t else 1", "abs", "min(1)", "1 <", ""]
     bad = [{**ok, "rules": [{"when": c, "press": "a"}]} for c in code]
-    bad += [{**ok, "rules": [{"when": "1", "press": k}]} for k in ("cmd+q", "fn", "")] + [{**ok, "rules": [{"when": "1"}]}, {**ok, "rules": []}, {"seconds": 99}]
+    bad += [{**ok, "rules": [{"when": "1", "press": k}]} for k in ("cmd+q", "fn", "")] + [{**ok, "rules": [{"when": "1"}]}, {**ok, "rules": []}, {"seconds": 99}, {**ok, "start": ["cmd+q"]}]
     bad += [{**ok, "things": [{"name": n, "at": [1, 1]}]} for n in ("t", "A", "a b")] + [{**ok, "things": [{"name": "me", "at": [1]}]}, {**ok, "rules": [{"when": "1", "click": "who"}]}]
     for args in bad:
         try:

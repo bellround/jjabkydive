@@ -360,7 +360,13 @@ final class Actions {
                                         tolerance: Int(thing["tolerance"] as? Double ?? 40), area: thing["area"] as? [Double], around: thing["around"] as? String)
                 }
                 let new = Player(Reflex(things: made, rules: rules, until: args["until"]))
+                var checked = Date.distantPast  // only used on the player's thread
                 let guarded = { [self] in
+                    if Date().timeIntervalSince(checked) > 0.3 {  // asking the app takes a moment
+                        guard try screen.window().frame == map.window else { throw Failure("The window has moved. Take a new screenshot.") }
+                        guard screen.focused()?.isSecure != true else { throw Failure("This is a password field. The user has to type it.") }
+                        checked = Date()
+                    }
                     try check(task)
                     guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
                     try requireFront()
@@ -373,6 +379,7 @@ final class Actions {
                         try post(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: true), task)
                     case .up(let key): send(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: false))
                     case .click(let x, let y):
+                        checked = .distantPast
                         try guarded()
                         if let point = map.point(x: x, y: y) { try mouseClick(point, false, task) }
                     }
