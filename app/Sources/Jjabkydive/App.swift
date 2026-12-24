@@ -38,7 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var answering = false  // the box holds Claude's text and it is still growing
 
     private static let modes = [("never", "묻지 않기"), ("once", "위험한 작업만 한 번"), ("risky", "위험한 동작마다"), ("every", "모든 동작마다")]
-    private static let models = [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku")]
+    private static let models = [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku"), ("game", "게임")]
     private var mode: String { UserDefaults.standard.string(forKey: "mode") ?? "never" }
     private var model: String { UserDefaults.standard.string(forKey: "model") ?? "sonnet" }
     private var hotKey: HotKey { HotKey.all.first { $0.name == UserDefaults.standard.string(forKey: "hotkey") } ?? HotKey.all[0] }

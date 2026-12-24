@@ -232,6 +232,14 @@ async def test_press_keys():
     keys = lambda *k, **more: A.check_keys({"keys": list(k), **more})
     button = {"element": {"role": "AXTextArea", "label": ""}}
     assert A.risks("press_keys", keys("left", "left", "up"), {}) == []
+    held = keys("Right@400", "wait@300", "enter@50")
+    assert held == {"keys": ["right", "enter"], "holds": [400, 50], "waits": [300, 0]} and A.risks("press_keys", held, {}) == [("enter", "")]
+    for bad in (["left@9999"], ["wait@5"], ["left@-1"], ["left@3000"] * 4):
+        try:
+            keys(*bad)
+        except A.Refused:
+            continue
+        raise AssertionError(bad)
     assert A.risks("press_keys", keys("left", "Return", "enter"), {}) == [("enter", "")]
     # Tab may land on a button that space would press, so the text field seen before does not count.
     assert A.risks("press_keys", keys("space"), button) == [] and A.risks("press_keys", keys("tab", "space"), button) == [("coordinate_click", "")]

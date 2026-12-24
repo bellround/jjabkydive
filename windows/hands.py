@@ -803,7 +803,7 @@ class Hands:
             elif tool in {"press_key", "press_keys"}:
                 if away:
                     self.come_forward(a, task, refocus=True)
-                self.press([a["key"]] if tool == "press_key" else a["keys"], task)
+                self.press([a["key"]] if tool == "press_key" else a["keys"], task, a.get("holds"), a.get("waits"))
             else:
                 raise Failure(f"Unknown tool {tool}.")
         self.versions.invalidate()
@@ -973,7 +973,8 @@ class Hands:
             time.sleep(0.04)
         raise Failure("The text may not have arrived. Call look and check the field.")
 
-    def press(self, combos: list[str], task: int):
+    def press(self, combos: list[str], task: int, holds: list[int] | None = None, waits: list[int] | None = None):
+        """`holds` and `waits` are milliseconds per key: how long it stays down, and how long nothing happens after it."""
         for index, combo in enumerate(combos):
             *mods, key = combo.split("+")
             try:
@@ -985,14 +986,26 @@ class Hands:
                 self.stroke(["ctrl"], "home")  # old Windows fields do not know ctrl+a, and new text would be added to the old
                 self.stroke(["ctrl", "shift"], "end")
             else:
-                self.stroke(mods, key)
+                self.stroke(mods, key, (lambda: self.pause(holds[index], task)) if holds else lambda: None)
+            if waits:
+                self.pause(waits[index], task)
 
-    def stroke(self, mods: list[str], key: str):
+    def pause(self, ms: int, task: int):
+        """Ends early when the user stops the task, steps in or goes to another app."""
+        end = time.monotonic() + ms / 1000
+        while (left := end - time.monotonic()) > 0:
+            self.require_front(task)
+            time.sleep(min(0.03, left))
+
+    def stroke(self, mods: list[str], key: str, held_down=lambda: None):
         held, code, wide = [key_code(m) for m in mods], key_code(key), key in EXTENDED
         # ponytail: with Korean input on, a bare letter types Hangul; switch the layout if games ever need it
         send([key_event(m, False) for m in held] + [key_event(code, False, wide)])
-        time.sleep(0.02)
-        send([key_event(code, True, wide)] + [key_event(m, True) for m in reversed(held)])
+        try:
+            time.sleep(0.02)
+            held_down()
+        finally:  # whatever happens, no key stays down
+            send([key_event(code, True, wide)] + [key_event(m, True) for m in reversed(held)])
         time.sleep(0.03)
 
     # --- coming to the front ---

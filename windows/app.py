@@ -27,7 +27,7 @@ from hands import kernel32, user32  # noqa: E402
 PAPER, INK, FAINT, FONT = "#fffaf5", "#2b2724", "#8d8580", "Malgun Gothic"
 WIDTH = 360
 MODES = {"never": "묻지 않기", "once": "위험한 작업만 한 번", "risky": "위험한 동작마다", "every": "모든 동작마다"}
-MODELS = {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku"}
+MODELS = {"sonnet": "Sonnet", "opus": "Opus", "haiku": "Haiku", "game": "게임"}
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WM_HOTKEY, WM_REGISTER = 0x0312, 0x8001
 

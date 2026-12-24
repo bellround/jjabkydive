@@ -217,7 +217,9 @@ final class Actions {
             let text = args["text"] as? String ?? ""
             try away ? typeAway(text, task) : paste(text, task)
         case "press_key": try pressKeys([args["key"] as? String ?? ""], away, task)
-        case "press_keys": try pressKeys(args["keys"] as? [String] ?? [], away, task)
+        case "press_keys":
+            let times = { (name: String) in (args[name] as? [Int] ?? []).map { Double($0) / 1000 } }
+            try pressKeys(args["keys"] as? [String] ?? [], away, task, holds: times("holds"), waits: times("waits"))
         case "scroll": try away ? scrollAway(args, task) : scroll(args, task)
         case "open_app":
             note = try open(args["app"] as? String ?? "", front: !turnsAway, task)
@@ -260,11 +262,15 @@ final class Actions {
     }
 
     /// Many keys in one go. Every one is checked, since earlier ones may have moved the focus or the user may step in.
-    private func pressKeys(_ combos: [String], _ away: Bool, _ task: Int) throws {
+    /// `holds` and `waits` are seconds per key: how long it stays down, and how long nothing happens after it.
+    private func pressKeys(_ combos: [String], _ away: Bool, _ task: Int, holds: [Double] = [], waits: [Double] = []) throws {
         guard !combos.isEmpty else { throw Failure("No keys given.") }
-        if away { return try pressAway(combos, task) }
+        if away {
+            guard holds.isEmpty else { throw Self.needsFront }
+            return try pressAway(combos, task)
+        }
         let codes = try combos.map(Self.keyCode)
-        try typingLatin(codes) { try press(codes, task) }
+        try typingLatin(codes) { try press(codes, task, holds, waits) }
     }
 
     /// With Korean input on, the key "a" would type "ㅁ". Switches to a Latin layout for plain letters, then back.
@@ -290,7 +296,7 @@ final class Actions {
     }
 
     /// The checks come right before each key, after any waiting is over.
-    private func press(_ codes: [(Int, CGEventFlags)], _ task: Int) throws {
+    private func press(_ codes: [(Int, CGEventFlags)], _ task: Int, _ holds: [Double], _ waits: [Double]) throws {
         for (index, (code, flags)) in codes.enumerated() {
             if index > 0 { Thread.sleep(forTimeInterval: 0.04) }
             let harmless = [kVK_Tab, kVK_Return, kVK_Escape].contains(code)
@@ -302,7 +308,19 @@ final class Actions {
                 // The first key goes where the approval check looked; later ones may follow the focus inside the app.
                 try index == 0 ? requireFocus(secureAllowed: harmless) : requireOwnFocus(secureAllowed: harmless)
             } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
-            try key(code, flags, task)
+            try key(code, flags, task, hold: holds.indices.contains(index) ? holds[index] : 0)
+            if waits.indices.contains(index) { try pause(waits[index], task) }
+        }
+    }
+
+    /// Ends early when the user stops the task, steps in or goes to another app.
+    private func pause(_ seconds: Double, _ task: Int) throws {
+        let end = Date(timeIntervalSinceNow: seconds)
+        while end.timeIntervalSinceNow > 0 {
+            try check(task)
+            guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+            try requireFront()
+            Thread.sleep(forTimeInterval: min(0.03, max(0, end.timeIntervalSinceNow)))
         }
     }
 
@@ -698,13 +716,14 @@ final class Actions {
 
     static func count(_ text: String, in value: String) -> Int { value.components(separatedBy: text).count - 1 }
 
-    private func key(_ code: Int, _ flags: CGEventFlags, _ task: Int) throws {
+    private func key(_ code: Int, _ flags: CGEventFlags, _ task: Int, hold: Double = 0) throws {
         let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)
         let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: false)
         down?.flags = flags
         up?.flags = flags
         try post(down, task)
-        send(up)
+        defer { send(up) }  // whatever happens, no key stays down
+        try pause(hold, task)
     }
 
     private func post(_ event: CGEvent?, _ task: Int) throws {

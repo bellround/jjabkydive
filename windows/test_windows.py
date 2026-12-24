@@ -173,6 +173,10 @@ def live_form(d: Driver):
         d("click", element=ids(screen, "name")[0], then="nothing")
         screen = d("press_keys", keys=["ctrl+a", "delete"])["screen"]
         assert "value" not in [line for line in screen.split("\n") if '"name"' in line][0], screen
+        began = time.monotonic()
+        screen = d("press_keys", keys=["1", "2"], holds=[300, 0], waits=[0, 200])["screen"]
+        assert time.monotonic() - began > 0.5 and 'value="12"' in screen, screen
+        screen = d("press_keys", keys=["ctrl+a", "delete"])["screen"]
         d("click", element=ids(screen, "secret")[0], then="nothing")
         assert "password" in d("type_text", ok=False, text="x")["text"]
         print("ok live: click, type, line break, checkbox, keys, password field")
