@@ -36,6 +36,7 @@ class SoftPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isOpaque = false  // only for the rounded corners; the bubble itself is opaque
         backgroundColor = .clear
+        appearance = NSAppearance(named: .aqua)  // light paper with dark text, also in dark mode
         hasShadow = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
@@ -227,13 +228,12 @@ final class Panels {
 
 private struct Paper: ViewModifier {
     let radius: CGFloat
-    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         content
             .frame(width: SoftPanel.width)
             .frame(maxHeight: .infinity, alignment: .top)
-            .background(scheme == .dark ? Color(red: 0.16, green: 0.15, blue: 0.15) : Color(red: 1, green: 0.98, blue: 0.96))
+            .background(Color(red: 1, green: 0.98, blue: 0.96))
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .ignoresSafeArea()
     }
