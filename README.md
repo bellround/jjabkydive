@@ -25,7 +25,7 @@ open build/Jjabkydive.app
 
 ## Windows
 
-> 자동 테스트용 창으로만 확인하는 단계다. 실제 앱(Teams, Discord 등)에서는 아직 써보지 않았다.
+> GitHub의 Windows 서버에서 시험용 창과 Chrome으로만 확인했다. 실제 Claude 연결과 Teams, Discord 같은 앱에서는 아직 써보지 않았다.
 
 필요한 것: Windows 11, [uv](https://docs.astral.sh/uv/getting-started/installation/), [Claude Code](https://code.claude.com/docs/en/setup)(`%USERPROFILE%\.local\bin\claude.exe`)
 

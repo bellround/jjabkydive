@@ -22,6 +22,19 @@ jobs:
         run: uv run --project agent --frozen agent/test_agent.py
       - if: success() || failure()
         run: uv run --project agent --frozen windows/test_windows.py ${{ matrix.part }}
+      - name: start.cmd, twice, since the second start must do nothing
+        if: matrix.part == 'app'
+        timeout-minutes: 2
+        run: |
+          cmd /c windows\start.cmd
+          Start-Sleep 8
+          cmd /c windows\start.cmd
+          Start-Sleep 5
+          Get-Content "$env:LOCALAPPDATA\jjabkydive\agent.log" -ErrorAction Continue
+          $apps = @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object CommandLine -like '*windows\app.py*')
+          $apps | Format-List ProcessId, ParentProcessId, CommandLine
+          $roots = @($apps | Where-Object { $apps.ProcessId -notcontains $_.ParentProcessId })
+          if ($roots.Count -ne 1) { throw "expected one running app, found $($roots.Count)" }
       - if: always() && matrix.part == 'app'
         uses: actions/upload-artifact@v4
         with:
