@@ -883,7 +883,6 @@ class Hands:
                     guard()
                     self.mouse(shot.point(*key), False, task)
                 elif what == "down":
-                    guard()
                     if not joined:  # UI Automation, on the player's own thread
                         import comtypes
                         comtypes.CoInitializeEx(0)
@@ -893,6 +892,7 @@ class Hands:
                         raise Failure("Windows does not say where the keyboard is, so it could be a password field. Click the game first.")
                     if focus.element.CachedIsPassword:
                         raise Failure("This is a password field. The user has to type it.")
+                    guard()  # last, as asking for the focus takes a moment
                     send([key_event(key_code(key), False, key in EXTENDED)])
                 else:
                     send([key_event(key_code(key), True, key in EXTENDED)])

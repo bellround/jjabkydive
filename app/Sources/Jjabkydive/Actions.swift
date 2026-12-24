@@ -375,7 +375,8 @@ final class Actions {
                     switch $0 {
                     case .down(let key):
                         // Before every key: the one before, a click or the page itself may have moved the focus.
-                        guard screen.focused()?.isSecure != true else { throw Failure("This is a password field. The user has to type it.") }
+                        // Many games do not report a focus; then the system's own sign that a password is being entered decides, as for other keys.
+                        try requireOwnFocus(secureAllowed: false)
                         try guarded()
                         try post(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: true), task)
                     case .up(let key): send(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: false))
