@@ -974,12 +974,20 @@ class Hands:
                 self.require_focus(task, same=index == 0, secret_allowed=key in {"tab", "enter", "escape"})
             except Failure as e:
                 raise Failure(f"Stopped after {index} keys. {e}") from None
-            held, code, wide = [key_code(m) for m in mods], key_code(key), key in EXTENDED
-            # ponytail: with Korean input on, a bare letter types Hangul; switch the layout if games ever need it
-            send([key_event(m, False) for m in held] + [key_event(code, False, wide)])
-            time.sleep(0.02)
-            send([key_event(code, True, wide)] + [key_event(m, True) for m in reversed(held)])
-            time.sleep(0.03)
+            focus = self.focused() if combo == "ctrl+a" else None
+            if focus and "EDIT" in (focus.element.GetCachedPropertyValue(CLASS) or "").upper():
+                self.stroke(["ctrl"], "home")  # old Windows fields do not know ctrl+a, and new text would be added to the old
+                self.stroke(["ctrl", "shift"], "end")
+            else:
+                self.stroke(mods, key)
+
+    def stroke(self, mods: list[str], key: str):
+        held, code, wide = [key_code(m) for m in mods], key_code(key), key in EXTENDED
+        # ponytail: with Korean input on, a bare letter types Hangul; switch the layout if games ever need it
+        send([key_event(m, False) for m in held] + [key_event(code, False, wide)])
+        time.sleep(0.02)
+        send([key_event(code, True, wide)] + [key_event(m, True) for m in reversed(held)])
+        time.sleep(0.03)
 
     # --- coming to the front ---
 

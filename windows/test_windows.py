@@ -172,7 +172,7 @@ def live_form(d: Driver):
         assert "saved 봄 캠페인 👋 / 첫 줄+둘째 줄 / True" in screen, screen
         d("click", element=ids(screen, "name")[0], then="nothing")
         screen = d("press_keys", keys=["ctrl+a", "delete"])["screen"]
-        assert "봄 캠페인 👋\"" not in [line for line in screen.split("\n") if '"name"' in line][0], screen
+        assert "value" not in [line for line in screen.split("\n") if '"name"' in line][0], screen
         d("click", element=ids(screen, "secret")[0], then="nothing")
         assert "password" in d("type_text", ok=False, text="x")["text"]
         print("ok live: click, type, line break, checkbox, keys, password field")
@@ -264,6 +264,12 @@ def live_browser(d: Driver):
                 screen = d("type_text", text=text)["screen"]
             screen = d("click", element=ids(screen, "저장")[0])["screen"]
             assert "결과 한글 abc | 가" in screen and "편집 👋" in screen, screen
+            d("click", element=ids(screen, "이름")[0], then="nothing")
+            wait(lambda: d.hands.is_on_clicked(d.hands.focused()), 3, "focus on 이름")
+            d("press_keys", keys=["ctrl+a"], then="nothing")
+            screen = d("type_text", text="새 이름")["screen"]
+            screen = d("click", element=ids(screen, "저장")[0])["screen"]
+            assert "결과 새 이름 | 가" in screen, screen
             before = screen
             screen = d("scroll", direction="down", amount=100)["screen"]
             assert screen != before
