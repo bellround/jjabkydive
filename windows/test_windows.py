@@ -162,6 +162,9 @@ def live_form(d: Driver):
         screen = d("look")["screen"]
         assert "봄 캠페인 👋" in screen, screen
         d("click", element=ids(screen, "memo")[0], then="nothing")
+        # The form runs in powershell.exe, so it counts as a terminal until the test says otherwise.
+        assert "Line breaks" in d("type_text", ok=False, text="a\nb")["text"]
+        H.TERMINALS = tuple(t for t in H.TERMINALS if t != "powershell")
         screen = d("type_text", text="첫 줄\n둘째 줄")["screen"]
         d("click", element=ids(screen, "private")[0], then="nothing")
         screen = d("look")["screen"]
