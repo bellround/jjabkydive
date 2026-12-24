@@ -364,7 +364,6 @@ final class Actions {
                 let guarded = { [self] in
                     if Date().timeIntervalSince(checked) > 0.3 {  // asking the app takes a moment
                         guard try screen.window().frame == map.window else { throw Failure("The window has moved. Take a new screenshot.") }
-                        guard screen.focused()?.isSecure != true else { throw Failure("This is a password field. The user has to type it.") }
                         checked = Date()
                     }
                     try check(task)
@@ -375,6 +374,8 @@ final class Actions {
                 try await new.start(filter, config, first: first, wrap: { [self] in try typingLatin(Array(codes.values), $0) }, act: { [self] in
                     switch $0 {
                     case .down(let key):
+                        // Before every key: the one before, a click or the page itself may have moved the focus.
+                        guard screen.focused()?.isSecure != true else { throw Failure("This is a password field. The user has to type it.") }
                         try guarded()
                         try post(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: true), task)
                     case .up(let key): send(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: false))

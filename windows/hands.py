@@ -888,8 +888,10 @@ class Hands:
                         import comtypes
                         comtypes.CoInitializeEx(0)
                         joined.append(True)
-                    focus = self.focused()
-                    if focus and focus.element.CachedIsPassword:
+                    focus = self.focused() or self.focused()  # once more, as a single miss must not end a round
+                    if not focus:
+                        raise Failure("Windows does not say where the keyboard is, so it could be a password field. Click the game first.")
+                    if focus.element.CachedIsPassword:
                         raise Failure("This is a password field. The user has to type it.")
                     send([key_event(key_code(key), False, key in EXTENDED)])
                 else:
