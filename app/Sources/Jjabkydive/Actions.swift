@@ -178,15 +178,17 @@ final class Actions {
             throw Failure("Esc-to-stop is not available, so acting is off. Tell the user to turn on Accessibility for Jjabkydive.")
         }
         // Working behind the user's back, there is nothing to wait for: neither the pointer nor the keyboard is needed.
-        while !isAway, !safety.quiet || DispatchQueue.main.sync(execute: chatHasDraft) {
+        // Turning to another app behind it does not touch what the user is typing in, and starts with a new reading anyway.
+        let turnsAway = tool == "open_app" && args["front"] as? Bool != true
+        while !turnsAway, !isAway, !safety.quiet {
             try check(task)
             Thread.sleep(forTimeInterval: 0.1)
         }
         try waitForSystemDialog(task)
-        guard !safety.needsLook else { throw Failure("The user stepped in, so the screen may have changed. Call look first.") }
+        guard turnsAway || !safety.needsLook else { throw Failure("The user stepped in, so the screen may have changed. Call look first.") }
 
         let away = isAway
-        if !away {
+        if !away, !turnsAway {
             // 2. The chat window must not catch what is meant for the app.
             freeKeyboard()
 
@@ -217,7 +219,10 @@ final class Actions {
         case "press_key": try pressKeys([args["key"] as? String ?? ""], away, task)
         case "press_keys": try pressKeys(args["keys"] as? [String] ?? [], away, task)
         case "scroll": try away ? scrollAway(args, task) : scroll(args, task)
-        case "open_app": note = try open(args["app"] as? String ?? "", front: args["front"] as? Bool ?? false, task)
+        case "open_app":
+            note = try open(args["app"] as? String ?? "", front: !turnsAway, task)
+            if turnsAway { forgetAfterIntervention() }
+            if args["stay"] as? Bool == true { DispatchQueue.main.sync { visit = nil } }  // the user wants to see it
         default: throw Failure("Unknown tool \(tool).")
         }
         screen.invalidate()
@@ -366,7 +371,8 @@ final class Actions {
     /// The user is in another app than the one Claude works in.
     private var isAway: Bool {
         guard let target = screen.target, !target.isTerminated else { return false }
-        return Self.frontmost() != target.processIdentifier
+        // While the user writes in the bar, the keyboard is theirs although the app is still in front.
+        return Self.frontmost() != target.processIdentifier || DispatchQueue.main.sync(execute: chatHasDraft)
     }
 
     private static let needsFront = Failure("This only works with the app in front, and the user is in another app. "
@@ -780,7 +786,7 @@ final class Actions {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first(where: \.isFinishedLaunching) else {
             throw Failure("It is not running yet. Open it without front first.")
         }
-        for _ in 0..<100 {
+        for _ in 0..<300 {
             try check(task)
             // All in one go on the main thread, where the user's input is seen, and right before the app comes forward.
             let ready = DispatchQueue.main.sync { () -> Bool in
