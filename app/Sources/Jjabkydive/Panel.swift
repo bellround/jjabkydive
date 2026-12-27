@@ -53,11 +53,14 @@ class SoftPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isOpaque = false  // the bubble is glass with rounded corners
         backgroundColor = .clear
-        appearance = NSAppearance(named: .darkAqua)  // white text on clear glass, also in light mode
+        appearance = NSAppearance(named: .darkAqua)  // white text on clear glass; `light` changes it
         hasShadow = false  // it draws a thin line around the glass
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
     }
+
+    /// Something bright is behind it: dark text without a shadow. The system's own light or dark mode does not matter.
+    var light = false { didSet { if light != oldValue { appearance = NSAppearance(named: light ? .aqua : .darkAqua) } } }
 
     override var canBecomeKey: Bool { takesKeys }
     override var canBecomeMain: Bool { false }
@@ -133,6 +136,7 @@ final class Panels {
     let bar = SoftPanel(takesKeys: true), box = SoftPanel(takesKeys: false)
     let history = HistoryPanel()
     private var hideTimer: Timer?
+    private var looking = false
     private var dragFrom: NSPoint?
     var isDragged: Bool { dragFrom != nil }
 
@@ -146,12 +150,37 @@ final class Panels {
         }
         for panel in [bar, box] { panel.onDrag = { [weak self] in self?.drag($0) } }
         settle()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.matchBackdrop() }  // after the windows have moved
+            }
+        }
+        // ponytail: a bar at rest is not checked when only the page behind it changes; add the user's scrolling if that shows
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.box.isVisible || self.bar.isKeyWindow else { return }
+            self.matchBackdrop()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        matchBackdrop()
+    }
+
+    private func matchBackdrop() {
+        guard !looking else { return }
+        looking = true
+        Task { @MainActor [weak self, bar, box] in
+            for panel in [bar, box] where panel.isVisible {
+                if let brightness = await Backdrop.brightness(behind: panel.frame) { panel.light = Backdrop.isLight(brightness, before: panel.light) }
+            }
+            self?.looking = false
+        }
     }
 
     private func drag(_ distance: CGSize?) {
         guard let distance else {
             if dragFrom != nil { UserDefaults.standard.set(NSStringFromPoint(bar.corner), forKey: "corner") }
             dragFrom = nil
+            matchBackdrop()
             return
         }
         if dragFrom == nil {
@@ -200,6 +229,7 @@ final class Panels {
     func openBar() {
         settle()
         bar.makeKeyAndOrderFront(nil)
+        matchBackdrop()
     }
 
     /// Hands the keyboard back to the app in front. A window only gives up key status when it leaves the screen.
@@ -222,7 +252,11 @@ final class Panels {
         hideTimer?.invalidate()
         hideTimer = nil
         box.alphaValue = 1
-        if !box.isVisible { box.orderFrontRegardless() }
+        if !box.isVisible {
+            box.light = bar.light  // most likely the same, until it has been looked at
+            box.orderFrontRegardless()
+            matchBackdrop()
+        }
     }
 
     static func readingTime(_ text: String) -> TimeInterval { min(max(5, 3 + Double(text.count) / 9), 40) }
@@ -247,13 +281,15 @@ final class Panels {
 
 private struct Paper: ViewModifier {
     let radius: CGFloat
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
+        let light = scheme == .light
         content
             .frame(width: SoftPanel.width)
             .frame(maxHeight: .infinity, alignment: .top)
-            .shadow(color: .black.opacity(0.7), radius: 2)  // keeps the white text readable over a light app
-            .background(.black.opacity(0.12))  // also makes clicks land here; they fall through fully clear places
+            .shadow(color: .black.opacity(light ? 0 : 0.7), radius: 2)  // keeps the white text readable where it is not dark behind it
+            .background((light ? Color.white : .black).opacity(0.12))  // also makes clicks land here; they fall through fully clear places
             .background {  // a little larger than the bubble, so the bright line on its edge is cut off
                 Color.clear.glassEffect(.clear, in: .rect(cornerRadius: radius + 2)).padding(-2)
             }
@@ -300,7 +336,7 @@ struct AnswerView: View {
                                 Text(model.rows[row].text).font(.system(size: 14))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(.white.opacity(row == model.picked ? 0.25 : 0), in: .rect(cornerRadius: 7))
+                                    .background(.primary.opacity(row == model.picked ? 0.2 : 0), in: .rect(cornerRadius: 7))
                                     .accessibilityAddTraits(row == model.picked ? .isSelected : [])
                                     .id(row)
                             }

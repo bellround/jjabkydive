@@ -605,6 +605,8 @@ func selfCheck() {
            "text already in its table cell is listed once")
     expect(AppDelegate.isPrivate("com.1password.1password") && AppDelegate.isPrivate("com.apple.Passwords") && !AppDelegate.isPrivate("com.google.Chrome"),
            "password apps are not sent along with a question")
+    expect(Backdrop.isLight(0.95, before: false) && !Backdrop.isLight(0.6, before: false) && Backdrop.isLight(0.6, before: true)
+           && !Backdrop.isLight(0.2, before: true), "dark text on a light background only")
     expect(PanelModel.next(0, by: 1, of: 3) == 1 && PanelModel.next(2, by: 1, of: 3) == 0 && PanelModel.next(0, by: -1, of: 3) == 2
            && PanelModel.next(nil, by: 1, of: 3) == 0 && PanelModel.next(nil, by: -1, of: 3) == 2, "the arrow keys go through the commands")
     let names = { AppDelegate.matching($0)?.map(\.name) }
