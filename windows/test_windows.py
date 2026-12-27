@@ -113,6 +113,15 @@ def test_reflex():
     assert sorted(r.step(frame(30), 0.2)[0]) == [("down", "left"), ("down", "space")]
     assert r.step(frame(28), 0.26)[0] == [("up", "space")] and r.step(frame(20), 0.4) == ([("up", "left")], True) and not r.release()
 
+    # Stopped before the first frame: no picture is taken outside the checks.
+    def stop():
+        raise ValueError("not in front")
+    plan["things"][0] = {"name": "rock", "color": "#ffffff", "tolerance": 40}
+    player = R.Player({**plan, "start": []}, frame(), lambda: 1 / 0, None, stop)
+    player.run()
+    text, picture = player.watch(1, lambda: None)
+    assert picture is None and "not in front" in text
+
 
 def test_safety():
     s = H.Safety()

@@ -69,6 +69,18 @@ async def test_once_mode():
     assert s.ran == ["type_text"]
 
 
+async def test_blocks_stop_for_other_work():
+    class Playing:
+        def __init__(self):
+            self.job = asyncio.create_task(asyncio.sleep(60))
+
+    for work in (lambda a: a.act("scroll", {}), lambda a: a.steps({"steps": [{"keys": ["a"]}]}), lambda a: a.ask_user("진행할까?")):
+        s = Swift("never", [YES])
+        playing = s.agent.stacker = Playing()
+        await work(s.agent)
+        assert playing.job.cancelled() and s.agent.stacker is None
+
+
 async def test_show_never_asks():
     s = Swift("every", element={"role": "AXButton", "label": "전송"})
     await s.agent.show({"element": "1:1", "label": "여기"})

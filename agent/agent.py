@@ -527,6 +527,7 @@ class Agent:
         return answer
 
     async def ask_user(self, question: str) -> None:
+        await self.unstack()  # nothing goes on being pressed while the user decides
         answer = await self.request("approve", text=question)
         if answer.get("rejected"):
             raise Refused("The user rejected this. Do not try it again; ask what they want instead.")
@@ -598,7 +599,6 @@ class Agent:
 
     async def act(self, name: str, args: dict) -> dict:
         async with self.lock:
-            await self.unstack()  # two would fight over the keys
             answer = await self.checked(name, args)
             if "screen" in answer:
                 answer["text"] += "\n" + self.news(answer["screen"])
@@ -612,6 +612,7 @@ class Agent:
 
     async def checked(self, name: str, args: dict, on_clicked: bool = False) -> dict:
         """The only way to act. `on_clicked`: only if the keyboard focus is on the element clicked last."""
+        await self.unstack()  # two would fight over the keys
         info = (await self.call("describe", {"tool": name, **args}))["info"]
         if name in {"play", "blocks"} and info.get("terminal"):
             raise Refused("Not in a terminal or code editor: keys pressed by themselves could run something there.")

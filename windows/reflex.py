@@ -188,7 +188,7 @@ class Player(threading.Thread):
         self.halt = True
         self.join(3)
 
-    def watch(self, seconds: float, guard) -> tuple[str, Image.Image]:
+    def watch(self, seconds: float, guard) -> tuple[str, Image.Image | None]:
         began = time.monotonic()
         while time.monotonic() - began < seconds and not self.ended:
             guard()
@@ -199,4 +199,6 @@ class Player(threading.Thread):
         still = now - self.moved
         head = self.ended or (f"Nothing has moved for {still:.1f} s: the round is probably over. The rules are still on." if still > 1.2 else "Still playing by your rules.")
         text = f"{head} {now - self.began:.1f} s, {self.count / max(0.1, now - self.began):.0f} frames a second.\n{self.engine.report(now - self.began)}"
-        return text + "\nThe picture is a film of the last moments, oldest first, half size.", film(self.frames or [self.grab()])
+        if not self.frames:
+            return text, None  # not a new picture: only the player's own thread checks that this is still the game
+        return text + "\nThe picture is a film of the last moments, oldest first, half size.", film(self.frames)

@@ -12,9 +12,8 @@ enum Backdrop {
         let own = content.applications.filter { $0.processID == getpid() }
         let config = SCStreamConfiguration()
         config.sourceRect = area.intersection(display.frame).offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
-        (config.width, config.height) = (32, 32)
-        config.scalesToFit = true
-        config.preservesAspectRatio = false
+        // The same shape as the area: in any other the rest is filled with black, which would count as dark.
+        (config.width, config.height) = (max(1, Int(config.sourceRect.width)), max(1, Int(config.sourceRect.height)))
         config.showsCursor = false
         guard let image = try? await SCScreenshotManager.captureImage(
             contentFilter: SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []), configuration: config) else { return nil }

@@ -910,6 +910,8 @@ class Hands:
         text, picture = self.player.watch(a["seconds"], lambda: self.safety.check(task))
         if self.player.ended:
             self.player = None
+        if picture is None:
+            return {"text": text}
         out = io.BytesIO()
         picture.save(out, "JPEG", quality=75)
         return {"text": text, "image": base64.b64encode(out.getvalue()).decode()}
