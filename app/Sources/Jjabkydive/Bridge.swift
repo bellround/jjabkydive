@@ -2,8 +2,12 @@ import Foundation
 
 /// Runs the Python agent and exchanges one JSON object per line with it. Use from the main thread.
 final class Bridge {
-    static let home = FileManager.default.homeDirectoryForCurrentUser
-        .appending(path: "Library/Application Support/jjabkydive")
+    static let home: URL = {
+        let mathbong = Bundle.main.url(forResource: "mathbong", withExtension: "enabled") != nil
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support")
+            .appending(path: mathbong ? "jjabkydive-mathbong" : "jjabkydive")
+    }()
 
     var onMessage: ([String: Any]) -> Void = { _ in }
     var onExit: () -> Void = {}

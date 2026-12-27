@@ -400,7 +400,7 @@ struct CommandInput: NSViewRepresentable {
         view.textContainer?.lineFragmentPadding = 0
         view.isVerticallyResizable = true
         view.autoresizingMask = [.width]
-        view.setAccessibilityLabel("Claude에게 할 말")
+        view.setAccessibilityLabel("\(Main.assistantName)에게 할 말")
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.documentView = view

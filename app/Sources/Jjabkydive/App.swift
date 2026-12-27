@@ -5,6 +5,11 @@ import ServiceManagement
 
 @main
 enum Main {
+    static let isMathbong = Bundle.main.bundleIdentifier == "local.jjabkydive.mathbong"
+    static let appName = isMathbong ? "Jjabkydive-Mathbong" : "Jjabkydive"
+    static let assistantName = isMathbong ? "Mathbong" : "Claude"
+    static let buildScript = isMathbong ? "build-mathbong.sh" : "build.sh"
+
     static func main() {
         if CommandLine.arguments.contains("--self-check") { selfCheck(); return }
         signal(SIGPIPE, SIG_IGN)
@@ -18,12 +23,35 @@ enum Main {
 
 struct HotKey {
     let name: String, code: Int, carbon: Int, flags: CGEventFlags
-    static let all = [
+    static let mathbong = [
+        HotKey(name: "⌃⌥⇧Space", code: kVK_Space, carbon: controlKey | optionKey | shiftKey, flags: [.maskControl, .maskAlternate, .maskShift]),
+        HotKey(name: "⌃⌥Space", code: kVK_Space, carbon: controlKey | optionKey, flags: [.maskControl, .maskAlternate]),
+    ]
+    static let original = [
         HotKey(name: "⌥⇧Space", code: kVK_Space, carbon: optionKey | shiftKey, flags: [.maskAlternate, .maskShift]),
         HotKey(name: "⌃⇧Space", code: kVK_Space, carbon: controlKey | shiftKey, flags: [.maskControl, .maskShift]),
         HotKey(name: "⌥Space", code: kVK_Space, carbon: optionKey, flags: .maskAlternate),
         HotKey(name: "⌃Space", code: kVK_Space, carbon: controlKey, flags: .maskControl),
     ]
+    static let all = Main.isMathbong ? mathbong : original
+    static let drawName = Main.isMathbong ? "⌃⌥⇧D" : "⌥⇧D"
+    static let drawModifiers = all[0].carbon
+}
+
+enum MathbongModels {
+    static let ids = ["codex-gpt-6.3-astra", "codex-gpt-6-astra-master", "codex-gpt-6-astra-mail",
+                      "bssm-codex-gpt-5.5", "bssm-codex-gpt-5.5-high", "bssm-codex-gpt-5.4-mini"]
+
+    static func resolve(saved: String?, environment: String?) -> String {
+        if let saved, ids.contains(saved) { return saved }
+        var id = environment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if id.hasPrefix("mathbong/") { id.removeFirst("mathbong/".count) }
+        return id.isEmpty ? ids[0] : id
+    }
+
+    static func fields(_ id: String, game: Bool) -> [String: String] {
+        ["model": game ? "game" : "sonnet", "mathbong_model": id]
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -38,15 +66,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var answering = false  // the box holds Claude's text and it is still growing
 
     private static let modes = [("never", "묻지 않기"), ("once", "위험한 작업만 한 번"), ("risky", "위험한 동작마다"), ("every", "모든 동작마다")]
-    private static let models = [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku"), ("game", "게임")]
+    private static let models = Main.isMathbong ? MathbongModels.ids.map { ($0, $0) }
+        : [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku"), ("game", "게임")]
     private var mode: String { UserDefaults.standard.string(forKey: "mode") ?? "never" }
-    private var model: String { UserDefaults.standard.string(forKey: "model") ?? "sonnet" }
+    // UserDefaults.standard is scoped to the running app's bundle identifier.
+    private static let modelKey = Main.isMathbong ? "mathbong_model" : "model"
+    private var model: String {
+        let saved = UserDefaults.standard.string(forKey: Self.modelKey)
+        guard Main.isMathbong else { return saved ?? "sonnet" }
+        return MathbongModels.resolve(saved: saved, environment: ProcessInfo.processInfo.environment["MATHBONG_MODEL"])
+    }
+    private var game: Bool { Main.isMathbong && UserDefaults.standard.bool(forKey: "mathbong_game") }
+    private var modelFields: [String: String] {
+        Main.isMathbong ? MathbongModels.fields(model, game: game) : ["model": model]
+    }
     private var hotKey: HotKey { HotKey.all.first { $0.name == UserDefaults.standard.string(forKey: "hotkey") } ?? HotKey.all[0] }
     private var view: PanelModel { panels.model }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "bubble.left.fill", accessibilityDescription: "Jjabkydive")
+        let symbol = Main.isMathbong ? "m.circle.fill" : "bubble.left.fill"
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: Main.appName)
+        if Main.isMathbong { item.button?.toolTip = Main.appName }
         item.menu = NSMenu()
         item.menu?.delegate = self
 
@@ -57,7 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bridge.onExit = { [weak self] in
             guard let self, self.busy else { return }
             self.finish()
-            self.show("Claude 연결이 끊겼어. 다시 말하면 새로 연결할게.")
+            self.show("\(Main.assistantName) 연결이 끊겼어. 다시 말하면 새로 연결할게.")
         }
         actions.releaseFocus = { [panels] in panels.releaseKey() }
         actions.passThrough = { [panels] in panels.passThrough = $0 }
@@ -81,12 +122,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil)
         registerHotKey()
         let drawID = EventHotKeyID(signature: 0x6A6A6162, id: 2)
-        let drawFailed = RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(optionKey | shiftKey), drawID, GetApplicationEventTarget(), 0, &drawKeyRef) != noErr
+        let drawFailed = RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(HotKey.drawModifiers), drawID, GetApplicationEventTarget(), 0, &drawKeyRef) != noErr
         panels.bar.orderFrontRegardless()  // without taking the keyboard from what the user is doing
-        if drawFailed { show("그리기 단축키 ⌥⇧D를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
+        if drawFailed { show("그리기 단축키 \(HotKey.drawName)를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
         askPermissions()
         _ = startTap()
-        try? bridge.send(["type": "warm", "model": model])  // connecting takes seconds; the first question need not wait for it
+        var warm = modelFields
+        warm["type"] = "warm"
+        try? bridge.send(warm)
         // On by default, but only once: turning it off, here or in System Settings, has to stick.
         if !UserDefaults.standard.bool(forKey: "loginAsked") { setLogin(true) }
     }
@@ -104,7 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         let capture = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
         if !trusted || !capture {
-            show("화면을 보고 조작하려면 시스템 설정 > 개인정보 보호 및 보안에서 '손쉬운 사용'과 '화면 및 시스템 오디오 녹음'에 Jjabkydive를 켜줘. 켠 다음 앱을 다시 실행해줘.")
+            show("화면을 보고 조작하려면 시스템 설정 > 개인정보 보호 및 보안에서 '손쉬운 사용'과 '화면 및 시스템 오디오 녹음'에 \(Main.appName)를 켜줘. 켠 다음 앱을 다시 실행해줘.")
         }
     }
 
@@ -114,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             on ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister()
             UserDefaults.standard.set(true, forKey: "loginAsked")
-            if on, !opensAtLogin { show("시스템 설정 > 일반 > 로그인 항목 및 확장 프로그램에서 Jjabkydive를 허용해줘.") }
+            if on, !opensAtLogin { show("시스템 설정 > 일반 > 로그인 항목 및 확장 프로그램에서 \(Main.appName)를 허용해줘.") }
         } catch { show("자동 실행 설정을 바꾸지 못했어. (\(error.localizedDescription))") }
     }
 
@@ -138,7 +181,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     struct Command { let name, what: String; var model: String?; let run: (AppDelegate) -> Void }
 
-    static let commands = [
+    private static var modelCommands: [Command] {
+        guard Main.isMathbong else {
+            return [use("/소넷", "sonnet"), use("/오퍼스", "opus"), use("/하이쿠", "haiku"), use("/게임", "game")]
+        }
+        return MathbongModels.ids.map { use("/" + $0, $0) } + [
+            Command(name: "/게임", what: "게임 모드 켜기/끄기", model: "game") {
+                $0.toggleGame()
+                $0.note($0.game ? "게임 모드를 켰어." : "게임 모드를 껐어.", 3)
+            }
+        ]
+    }
+
+    static let commands: [Command] = [
         // Not at once: an open menu holds up the key press until it closes.
         Command(name: "/설정", what: "설정 메뉴 (승인, 단축키, 자동 실행)") { $0.perform(#selector(openMenu), with: nil, afterDelay: 0, inModes: [.common]) },
         Command(name: "/기록", what: "작업 기록 보기") { $0.openHistory() },
@@ -146,14 +201,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Command(name: "/새대화", what: "새 대화 시작") { $0.newChat() },
         Command(name: "/그리기", what: "화면에 그리기") { $0.toggleDrawing() },
         Command(name: "/위치", what: "입력창을 처음 자리로") { $0.resetPlace() },
-        use("/소넷", "sonnet"), use("/오퍼스", "opus"), use("/하이쿠", "haiku"), use("/게임", "game"),
-        Command(name: "/종료", what: "Jjabkydive 끄기") { $0.quit() },
+    ] + modelCommands + [
+        Command(name: "/종료", what: "\(Main.appName) 끄기") { $0.quit() },
     ]
 
     private static func use(_ name: String, _ model: String) -> Command {
         let title = models.first { $0.0 == model }!.1
-        return Command(name: name, what: "\(title) 모델 쓰기", model: model) {
-            UserDefaults.standard.set(model, forKey: "model")
+        return Command(name: name, what: Main.isMathbong ? "모델 쓰기" : "\(title) 모델 쓰기", model: model) {
+            UserDefaults.standard.set(model, forKey: modelKey)
             $0.note("이제 \(title) 모델을 써.", 3)
         }
     }
@@ -166,7 +221,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// All of them when none matches: a Korean letter that is still being typed matches nothing.
     private func list(_ found: [Command]) -> [(name: String, text: String)] {
-        (found.isEmpty ? Self.commands : found).map { ($0.name, "\($0.name)  \($0.what)\($0.model == model ? " ✓" : "")") }
+        let selected = model
+        return (found.isEmpty ? Self.commands : found).map {
+            let checked = $0.model == selected || ($0.model == "game" && game)
+            return ($0.name, "\($0.name)  \($0.what)\(checked ? " ✓" : "")")
+        }
     }
 
     private func suggest(_ draft: String) {
@@ -227,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.safety.prepare()
         actions.safety.target = target?.processIdentifier
         work("생각 중")
-        let current = task, mode = mode, model = model
+        let current = task, mode = mode, fields = modelFields
         Actions.queue.async { [self] in
             actions.screen.target = target
             actions.safety.target = target?.processIdentifier  // again, after anything the old task still had in this queue
@@ -240,7 +299,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard current == task, busy else { return }
                 actions.safety.begin(current)
                 var ask: [String: Any] = ["type": "ask", "task": current, "text": text, "app": target?.localizedName ?? "", "window": title,
-                                          "approval": mode, "model": model]
+                                          "approval": mode]
+                for (key, value) in fields { ask[key] = value }
                 ask["circled"] = circled
                 ask["screen"] = seen
                 post(ask)
@@ -312,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func post(_ message: [String: Any]) {
         do { try bridge.send(message) } catch {
             finish()
-            show("Claude 쪽을 실행하지 못했어. build.sh를 다시 실행해줘. (\(error.localizedDescription))")
+            show("\(Main.assistantName) 쪽을 실행하지 못했어. \(Main.buildScript)를 다시 실행해줘. (\(error.localizedDescription))")
         }
     }
 
@@ -420,7 +480,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menuWanted = true
             return ["ok": true, "text": "The menu opens as soon as you have answered."]
         case "place": resetPlace()
-        case "model" where Self.models.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: "model")
+        case "model" where Self.models.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: Self.modelKey)
+        case "model" where Main.isMathbong && value == "game": UserDefaults.standard.set(true, forKey: "mathbong_game")
         case "approval" where Self.modes.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: "mode")
         case "hotkey" where HotKey.all.contains { $0.name == value }:
             UserDefaults.standard.set(value, forKey: "hotkey")
@@ -431,7 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ok = opensAtLogin == (value == "on")
         default: ok = false
         }
-        let now = "Now: model \(model), approval \(mode), shortcut \(hotKey.name), open at login \(opensAtLogin ? "on" : "off")."
+        let now = "Now: model \(model)\(game ? " (game)" : ""), approval \(mode), shortcut \(hotKey.name), open at login \(opensAtLogin ? "on" : "off")."
         return ["ok": ok, "text": (ok ? "Done. " : "That did not work. ") + now]
     }
 
@@ -449,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
                 guard granted, let calendar = store.defaultCalendarForNewEvents else {
-                    return done(false, "No permission for the calendar. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 캘린더에서 Jjabkydive를 켜줘.")
+                    return done(false, "No permission for the calendar. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 캘린더에서 \(Main.appName)를 켜줘.")
                 }
                 do {
                     for item in list {
@@ -550,17 +611,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
             return sub
         }
-        add("입력창 열기", to: menu, #selector(openBar))
+        if Main.isMathbong { menu.addItem(withTitle: Main.appName, action: nil, keyEquivalent: "") }
+        add(Main.isMathbong ? "입력창 열기 (\(hotKey.name))" : "입력창 열기", to: menu, #selector(openBar))
         add("마지막 답변 다시 보기", to: menu, #selector(showAgain))
         add("작업 기록 보기", to: menu, #selector(openHistory))
-        add("화면에 그리기 (⌥⇧D)", to: menu, #selector(toggleDrawing))
+        add("화면에 그리기 (\(HotKey.drawName))", to: menu, #selector(toggleDrawing))
         add("위치 처음으로", to: menu, #selector(resetPlace))
         add("새 대화", to: menu, #selector(newChat))
         if !usage.isEmpty { menu.addItem(withTitle: usage, action: nil, keyEquivalent: "") }
         menu.addItem(.separator())
         let modes = submenu("승인"), models = submenu("모델"), keys = submenu("단축키")
         for (id, title) in Self.modes { add(title, to: modes, #selector(pickMode), id, on: id == mode) }
-        for (id, title) in Self.models { add(title, to: models, #selector(pickModel), id, on: id == model) }
+        let selected = model
+        for (id, title) in Self.models { add(title, to: models, #selector(pickModel), id, on: id == selected) }
+        if Main.isMathbong { add("게임 모드", to: menu, #selector(toggleGame), on: game) }
         for key in HotKey.all { add(key.name, to: keys, #selector(pickHotKey), key.name, on: key.name == hotKey.name) }
         menu.addItem(.separator())
         add("로그인할 때 자동 실행", to: menu, #selector(toggleLogin), on: opensAtLogin)
@@ -576,7 +640,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panels.linger()
     }
     @objc private func pickMode(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "mode") }
-    @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "model") }
+    @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: Self.modelKey) }
+    @objc private func toggleGame() { UserDefaults.standard.set(!game, forKey: "mathbong_game") }
     @objc private func pickHotKey(_ item: NSMenuItem) {
         UserDefaults.standard.set(item.representedObject, forKey: "hotkey")
         registerHotKey()
@@ -616,6 +681,19 @@ func selfCheck() {
     expect(PanelModel.next(0, by: 1, of: 3) == 1 && PanelModel.next(2, by: 1, of: 3) == 0 && PanelModel.next(0, by: -1, of: 3) == 2
            && PanelModel.next(nil, by: 1, of: 3) == 0 && PanelModel.next(nil, by: -1, of: 3) == 2, "the arrow keys go through the commands")
     let names = { AppDelegate.matching($0)?.map(\.name) }
+    expect(HotKey.mathbong.allSatisfy { key in
+        !HotKey.original.contains { $0.code == key.code && $0.carbon == key.carbon }
+    } && HotKey.mathbong[0].carbon == (controlKey | optionKey | shiftKey), "Mathbong shortcuts do not overlap the original app")
+    let modelIDs = MathbongModels.ids
+    expect(MathbongModels.resolve(saved: nil, environment: " ") == "codex-gpt-6.3-astra"
+           && MathbongModels.resolve(saved: nil, environment: " mathbong/custom ") == "custom"
+           && MathbongModels.resolve(saved: modelIDs[1], environment: "custom") == modelIDs[1], "selection overrides environment and default")
+    expect(modelIDs.allSatisfy { id in
+        MathbongModels.fields(id, game: true) == ["model": "game", "mathbong_model": id]
+            && MathbongModels.fields(id, game: false) == ["model": "sonnet", "mathbong_model": id]
+    }, "game mode preserves the Mathbong model")
+    let choices = AppDelegate.commands.compactMap(\.model)
+    expect(choices == (Main.isMathbong ? modelIDs + ["game"] : ["sonnet", "opus", "haiku", "game"]), "bundle-specific slash choices")
     expect(names("/")?.count == AppDelegate.commands.count && names("/설") == ["/설정"] && names("/없음") == []
            && names("/Users/me") == nil && names("/설정 열어") == nil && names("안녕") == nil, "commands are told from text for Claude")
     let actions = Actions()

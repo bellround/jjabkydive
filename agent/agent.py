@@ -14,6 +14,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import blocks
 from claude_agent_sdk import (
@@ -30,9 +31,18 @@ from claude_agent_sdk import (
     tool,
 )
 
+if TYPE_CHECKING:
+    from mathbong import MathbongClient
+
+MATHBONG = Path(__file__).with_name("mathbong.enabled").exists()
 WINDOWS = sys.platform == "win32"
 CLAUDE = Path.home() / (".local/bin/claude.exe" if WINDOWS else ".local/bin/claude")
-WORKDIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "jjabkydive" if WINDOWS else Path.home() / "Library/Application Support/jjabkydive"
+if MATHBONG:
+    WORKDIR = Path.home() / "Library/Application Support/jjabkydive-mathbong"
+elif WINDOWS:
+    WORKDIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "jjabkydive"
+else:
+    WORKDIR = Path.home() / "Library/Application Support/jjabkydive"
 SELECT_ALL = "ctrl+a" if WINDOWS else "cmd+a"
 KEEP_DAYS = 30
 
@@ -467,7 +477,7 @@ class Agent:
     pending: dict[int, asyncio.Future] = field(default_factory=dict)
     next_id: int = 0
     history: Path | None = None  # folder for the record of what was done, one file per day
-    client: ClaudeSDKClient | None = None
+    client: "ClaudeSDKClient | MathbongClient | None" = None
     model: str = ""
     running: asyncio.Task | None = None
     region: bool = False  # whether the last screenshot was only a part
@@ -744,7 +754,7 @@ class Agent:
     def status(self, text: str) -> None:
         self.emit({"type": "status", "task": self.task, "text": text})
 
-    def server(self):
+    def screen_tools(self):
         def wrap(run):
             async def handler(args):
                 try:
@@ -845,7 +855,27 @@ class Agent:
             tools = [t for t in tools if t.name != "add_events"]  # Windows has no calendar every PC shares
             for t in tools:
                 t.description = for_windows(t.description)
-        return create_sdk_mcp_server("screen", tools=tools)
+        return tools
+
+    def server(self):
+        return create_sdk_mcp_server("screen", tools=self.screen_tools())
+
+    def mathbong_tools(self):
+        from jsonschema import Draft202012Validator
+
+        def checked(t):
+            # Direct calls skip MCP input validation. Reject extra fields before
+            # forwarding arguments to the same approval-gated handlers.
+            validator = Draft202012Validator(t.input_schema)
+
+            async def handler(args):
+                if not validator.is_valid(args):
+                    return {"content": [{"type": "text", "text": "Invalid tool arguments."}], "is_error": True}
+                return await t.handler(args)
+
+            return handler
+
+        return {t.name: (t.description, t.input_schema, checked(t)) for t in self.screen_tools()}
 
     async def permit(self, name: str, args: dict, _context) -> PermissionResultAllow | PermissionResultDeny:
         """Everything that is not a screen tool comes here. A search sends its words out, so it follows the approval mode."""
@@ -870,18 +900,30 @@ class Agent:
 
     # --- Claude session ---
 
-    async def warm(self, model: str) -> None:
+    async def warm(self, model: str, mathbong_model: str | None = None) -> None:
         """Ahead of the first question. Whatever is wrong is reported when there is one."""
         try:
-            await self.connect(model)
+            await self.connect(model, mathbong_model)
         except Exception as e:
             print("not connected yet:", e, file=sys.stderr)
 
-    async def connect(self, model: str) -> None:
+    async def connect(self, model: str, mathbong_model: str | None = None) -> None:
         async with self.connecting:
-            await self._connect(model)
+            await self._connect(model, mathbong_model)
 
-    async def _connect(self, model: str) -> None:
+    async def _connect(self, model: str, mathbong_model: str | None = None) -> None:
+        if MATHBONG:
+            if self.client is None:
+                from mathbong import MathbongClient
+
+                self.client = MathbongClient(SYSTEM_PROMPT, self.mathbong_tools())
+            # The first connect loads the configured default, so override it afterwards.
+            client = cast("MathbongClient", self.client)
+            await client.connect()
+            if isinstance(mathbong_model, str) and mathbong_model.strip():
+                client.model = mathbong_model.strip()
+            self.model = model
+            return
         model = GAME_MODEL if model == "game" else model
         if self.client is None:
             await check_login()
@@ -910,7 +952,7 @@ class Agent:
         said, self.seen, self.region, self.spent, began = [], None, False, {}, time.time()
         self.record("ask", msg["text"])
         try:
-            await self.connect(msg.get("model") or "sonnet")
+            await self.connect(msg.get("model") or "sonnet", msg.get("mathbong_model"))
             if self.stopped:
                 return
             # A window title is chosen by the web page, so it must not be able to close the tag.
@@ -943,6 +985,10 @@ class Agent:
                     raise RuntimeError(explain(m.error))
                 elif isinstance(m, ResultMessage) and m.is_error and not self.stopped:
                     raise RuntimeError(f"Claude 오류: {clean(m.result or m.subtype, 200)}")
+        except asyncio.CancelledError:
+            # Mathbong may end the response by cancelling a pending read on interrupt.
+            if not MATHBONG or not self.stopped:
+                raise
         except Exception as e:
             if not self.stopped:
                 failure = str(e) or type(e).__name__
@@ -993,7 +1039,7 @@ class Agent:
                 if msg.get("task") == self.task:
                     await self.halt()
             case "warm":
-                self.warming = asyncio.create_task(self.warm(msg.get("model") or "sonnet"))
+                self.warming = asyncio.create_task(self.warm(msg.get("model") or "sonnet", msg.get("mathbong_model")))
             case "new_chat":
                 await self.halt()
                 await self.disconnect()
@@ -1357,7 +1403,8 @@ def parse(line: bytes) -> dict | None:
 
 
 async def main() -> None:
-    drop_other_credentials(os.environ)
+    if not MATHBONG:
+        drop_other_credentials(os.environ)
     out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
     os.dup2(2, 1)  # a stray print must not corrupt the protocol
     agent = Agent(lambda m: out.write(json.dumps(m, ensure_ascii=False) + "\n"), history=WORKDIR / "history")

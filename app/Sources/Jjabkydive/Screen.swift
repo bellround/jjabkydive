@@ -213,7 +213,7 @@ final class Screen {
 
     func requireTarget() throws -> NSRunningApplication {
         guard AXIsProcessTrusted() else {
-            throw Failure("Accessibility permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Jjabkydive를 켜줘.")
+            throw Failure("Accessibility permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 \(Main.appName)를 켜줘.")
         }
         guard let target, !target.isTerminated else { throw Failure("The target app is not running.") }
         return target
@@ -495,7 +495,7 @@ final class Screen {
                               _ use: @escaping (ShotMap, SCContentFilter, SCStreamConfiguration) async throws -> T) throws -> T {
         let target = try requireTarget()
         guard CGPreflightScreenCaptureAccess() else {
-            throw Failure("Screen Recording permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 Jjabkydive를 켜고 앱을 다시 실행해줘.")
+            throw Failure("Screen Recording permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 \(Main.appName)를 켜고 앱을 다시 실행해줘.")
         }
         guard let frame = try window().frame else { throw Failure("Could not find the window position.") }
         let done = DispatchSemaphore(value: 0)

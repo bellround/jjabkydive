@@ -179,7 +179,7 @@ final class Actions {
     private func act(_ tool: String, _ args: [String: Any], task: Int) throws -> [String: Any] {
         // 1. Stopped, paused, or looking at an old screen?
         guard DispatchQueue.main.sync(execute: tapWorks) else {
-            throw Failure("Esc-to-stop is not available, so acting is off. Tell the user to turn on Accessibility for Jjabkydive.")
+            throw Failure("Esc-to-stop is not available, so acting is off. Tell the user to turn on Accessibility for \(Main.appName).")
         }
         // Working behind the user's back, there is nothing to wait for: neither the pointer nor the keyboard is needed.
         // Turning to another app behind it does not touch what the user is typing in, and starts with a new reading anyway.
@@ -405,7 +405,7 @@ final class Actions {
 
     func check(_ task: Int) throws {
         guard safety.allows(task) else { throw Failure("The user stopped this task.") }
-        guard !safety.menuOpen else { throw Failure("The user has the menu of jjabkydive open. Stop here and tell them what is left.") }
+        guard !safety.menuOpen else { throw Failure("The user has the menu of \(Main.isMathbong ? Main.appName : "jjabkydive") open. Stop here and tell them what is left.") }
     }
 
     /// macOS sometimes asks again whether we may record the screen. That is not the user leaving the app.

@@ -4,7 +4,20 @@
 
 지금 보고 있는 화면에서 바로 Claude에게 일을 시키는 개인용 앱. 맥용이고, [Windows용](#windows)도 있다. Windows 설명이 따로 없는 곳은 맥 기준이다. 화면 오른쪽 위 입력창에 명령하면 Claude가 현재 앱을 읽고 답하거나, 직접 클릭·입력한다. 답은 입력창 아래 네모 박스에 잠깐 떴다가 사라진다.
 
-API 키를 쓰지 않는다. 이 맥에 로그인된 Claude Code의 요금제 한도를 쓰며, Claude Code와 한도를 나눠 쓴다. 본인만 사용할 것. 내 로그인으로 다른 사람에게 제공하는 것은 [허용되지 않는다](https://code.claude.com/docs/en/legal-and-compliance).
+기본 빌드(`build.sh`)는 API 키를 쓰지 않는다. 이 맥에 로그인된 Claude Code의 요금제 한도를 쓰며, Claude Code와 한도를 나눠 쓴다. 본인만 사용할 것. 내 로그인으로 다른 사람에게 제공하는 것은 [허용되지 않는다](https://code.claude.com/docs/en/legal-and-compliance).
+
+### Mathbong 버전 (macOS)
+
+```sh
+./build-mathbong.sh
+open build/Jjabkydive-Mathbong.app
+```
+
+이 버전은 Claude 로그인 없이 Mathbong API를 쓴다. **질문과 화면 정보(스크린샷 포함)가 `https://llm.mathbong.com/v1`로 전송된다.** 실행 시 `MATHBONG_API_KEY` 또는 `~/.config/opencode/opencode.jsonc`나 `opencode.json`의 `provider.mathbong.options.apiKey`를 읽는다. 키를 앱에 넣지 않는다. 기본 모델은 `codex-gpt-6.3-astra`이며 앱 실행 환경의 `MATHBONG_MODEL`로 바꿀 수 있다. Claude 전용 웹 검색과 구독 한도 표시는 지원하지 않는다.
+
+입력창은 `⌃⌥⇧Space`(대체 `⌃⌥Space`), 화면 그리기는 `⌃⌥⇧D`로 연다. 메뉴나 `/`로 모델을 선택하면 다음 실행에도 기억하며 `MATHBONG_MODEL`보다 우선한다. 게임 모드는 `/게임`으로 따로 켜고 끈다.
+
+기본 앱과 설정을 분리하고 작업 기록, 로그, Python 환경은 `~/Library/Application Support/jjabkydive-mathbong`에 저장한다. 이전 공유 기록은 원래 폴더에 남는다. 별도 앱이라 macOS 권한을 다시 허용해야 할 수 있다.
 
 ## 설치
 
