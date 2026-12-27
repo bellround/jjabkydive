@@ -149,6 +149,7 @@ class App:
         self.task, self.busy, self.approval, self.answer, self.usage = 0, False, None, "", ""
         self.answering = self.menu_wanted = False
         self.status = self.listing = ""  # listing: commands shown in place of the answer
+        self.rows, self.picked = [], None  # the commands in it to pick from
         self.last_user, self.hide_at, self.draft, self.windows = 0, 0.0, "", set()
         self.marks, self.history, self.drag = [], None, None
 
@@ -162,8 +163,11 @@ class App:
         self.hint.bind("<Button-1>", lambda e: self.entry.focus_set())
         self.label = tk.Text(self.box, wrap="char", bd=0, highlightthickness=0, bg=PAPER, fg=INK, font=(FONT, 10), spacing2=3, cursor="arrow", state="disabled")
         self.label.pack(fill="both", expand=True, padx=16, pady=13)
+        self.label.tag_configure("picked", background="#f3dfd0")
         self.entry.bind("<Return>", self.on_return)
         self.entry.bind("<Escape>", lambda e: self.escape())
+        self.entry.bind("<Down>", lambda e: self.move(1))
+        self.entry.bind("<Up>", lambda e: self.move(-1))
         self.entry.bind("<<Modified>>", self.on_edit)
         self.entry.bind("<Control-a>", lambda e: (self.entry.tag_add("sel", "1.0", "end"), "break")[1])
         for window in (self.bar, self.box):
@@ -365,6 +369,8 @@ class App:
         if event.state & 1:
             return None  # Shift: a line break
         text = self.entry.get("1.0", "end-1c").strip()
+        if self.listing and self.rows and self.picked is not None:
+            text = self.rows[self.picked]
         if text:
             self.entry.delete("1.0", "end")
             self.draft = ""
@@ -383,8 +389,26 @@ class App:
         if self.approval is None and found is not None:
             self.listing, self.hide_at = self.commands(found), 0
             self.write(self.listing)
+            self.rows = found or list(COMMANDS)
+            self.pick(0 if found else None)  # Enter must not run something that was not typed
         else:
             self.unlist()
+
+    def pick(self, row: int | None):
+        self.picked = row
+        self.label.tag_remove("picked", "1.0", "end")
+        if row is not None:
+            self.label.tag_add("picked", f"{row + 1}.0", f"{row + 2}.0")
+        self.label.see(f"{(row or 0) + 1}.0")
+
+    def move(self, step: int):
+        """The arrow keys go through the list, around its ends. Without one they move the cursor as usual."""
+        if not (self.listing and self.rows):
+            self.suggest()  # an answer may have taken its place
+        if not (self.listing and self.rows):
+            return None
+        self.pick((0 if step > 0 else len(self.rows) - 1) if self.picked is None else (self.picked + step) % len(self.rows))
+        return "break"
 
     def unlist(self):
         if self.listing:
@@ -398,7 +422,7 @@ class App:
     def note(self, text: str, seconds: float):
         """In place of the answer for a moment, but never of a question."""
         if self.approval is None:
-            self.listing = text
+            self.listing, self.rows = text, []
             self.write(text)
             if self.busy:
                 self.root.after(round(seconds * 1000), lambda: self.unlist() if self.listing == text else None)
@@ -418,9 +442,8 @@ class App:
     def send(self, text: str):
         found = matching(text)
         if found is not None:
-            name = text if text in found else found[0] if len(found) == 1 and self.approval is None else None
-            if name:
-                self.root.after(10, lambda: self.run_command(name))
+            if text in found:
+                self.root.after(10, lambda: self.run_command(text))
                 return
             if self.approval is None:
                 self.note(("" if found else f"{text} 명령은 없어.\n\n") + self.commands(found), 12)

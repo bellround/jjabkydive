@@ -441,6 +441,15 @@ def live_app():
             shown, last = lambda: app.label.get("1.0", "end-1c"), app.answer
             app.entry.insert("1.0", "/")
             pump(lambda: all(name in shown() for name in W.COMMANDS), 5, "the list of commands")
+            picked = lambda: app.label.get(*app.label.tag_ranges("picked")).split()[0]
+            names = list(W.COMMANDS)
+            assert picked() == names[0]
+            app.entry.focus_force()  # keys go to what has the focus
+            app.entry.event_generate("<Down>")
+            pump(lambda: picked() == names[1], 5, "the arrow key")
+            app.entry.event_generate("<Up>")
+            app.entry.event_generate("<Up>")
+            pump(lambda: picked() == names[-1], 5, "the arrow key going around")
             app.entry.insert("end", "설")
             pump(lambda: shown().startswith("/설정") and "/기록" not in shown(), 5, "the shorter list")
             app.entry.delete("1.0", "end")

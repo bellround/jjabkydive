@@ -165,13 +165,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// All of them when none matches: a Korean letter that is still being typed matches nothing.
-    private func list(_ found: [Command]) -> String {
-        (found.isEmpty ? Self.commands : found).map { "\($0.name)  \($0.what)\($0.model == model ? " ✓" : "")" }.joined(separator: "\n")
+    private func list(_ found: [Command]) -> [(name: String, text: String)] {
+        (found.isEmpty ? Self.commands : found).map { ($0.name, "\($0.name)  \($0.what)\($0.model == model ? " ✓" : "")") }
     }
 
     private func suggest(_ draft: String) {
         if approval == nil, let found = Self.matching(draft) {
-            view.commands = list(found)
+            let rows = list(found)
+            view.commands = rows.map(\.text).joined(separator: "\n")
+            view.rows = rows
+            view.picked = found.isEmpty ? nil : 0  // Enter must not run something that was not typed
             panels.showBox()
         } else if !view.commands.isEmpty {
             view.commands = ""
@@ -191,10 +194,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// False when the text is for Claude. An answer to a question is, unless it is exactly a command.
     private func runCommand(_ text: String) -> Bool {
         guard let found = Self.matching(text) else { return false }
-        if let command = found.first(where: { $0.name == text }) ?? (approval == nil && found.count == 1 ? found[0] : nil) {
+        if let command = found.first(where: { $0.name == text }) {
             command.run(self)
         } else if approval == nil {
-            let all = list(found)
+            let all = list(found).map(\.text).joined(separator: "\n")
             note(found.isEmpty ? "\(text) 명령은 없어.\n\n\(all)" : all, 12)
         } else { return false }
         return true
@@ -602,6 +605,8 @@ func selfCheck() {
            "text already in its table cell is listed once")
     expect(AppDelegate.isPrivate("com.1password.1password") && AppDelegate.isPrivate("com.apple.Passwords") && !AppDelegate.isPrivate("com.google.Chrome"),
            "password apps are not sent along with a question")
+    expect(PanelModel.next(0, by: 1, of: 3) == 1 && PanelModel.next(2, by: 1, of: 3) == 0 && PanelModel.next(0, by: -1, of: 3) == 2
+           && PanelModel.next(nil, by: 1, of: 3) == 0 && PanelModel.next(nil, by: -1, of: 3) == 2, "the arrow keys go through the commands")
     let names = { AppDelegate.matching($0)?.map(\.name) }
     expect(names("/")?.count == AppDelegate.commands.count && names("/설") == ["/설정"] && names("/없음") == []
            && names("/Users/me") == nil && names("/설정 열어") == nil && names("안녕") == nil, "commands are told from text for Claude")

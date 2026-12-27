@@ -4,7 +4,9 @@ import SwiftUI
 final class PanelModel: ObservableObject {
     @Published var draft = "" { didSet { if draft != oldValue { onDraft(draft) } } }
     @Published var answer = ""
-    @Published var commands = ""  // shown in place of the answer, which stays as it is
+    @Published var commands = "" { didSet { rows = []; picked = nil } }  // shown in place of the answer, which stays as it is
+    @Published var rows: [(name: String, text: String)] = []  // the same as a list to pick from; set after `commands`
+    @Published var picked: Int?
     @Published var status = ""
     @Published var drawing = false
     @Published var asking = false  // the answer is an approval question
@@ -12,6 +14,19 @@ final class PanelModel: ObservableObject {
     var onSend: (String) -> Void = { _ in }
     var onDraft: (String) -> Void = { _ in }
     var onEscape: () -> Void = {}
+
+    /// The row the arrow keys go to, around the ends.
+    static func next(_ picked: Int?, by step: Int, of count: Int) -> Int {
+        picked.map { ($0 + step + count) % count } ?? (step > 0 ? 0 : count - 1)
+    }
+
+    /// False when there is no list, so the arrow key moves the cursor as usual.
+    func move(_ step: Int) -> Bool {
+        if rows.isEmpty { onDraft(draft) }  // an answer may have taken its place
+        guard !rows.isEmpty else { return false }
+        picked = Self.next(picked, by: step, of: rows.count)
+        return true
+    }
 }
 
 /// An opaque bubble that never activates our app, so the user's app stays in front.
@@ -279,7 +294,19 @@ struct AnswerView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    if !text.isEmpty {
+                    if !model.rows.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(model.rows.indices, id: \.self) { row in
+                                Text(model.rows[row].text).font(.system(size: 14))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(.white.opacity(row == model.picked ? 0.25 : 0), in: .rect(cornerRadius: 7))
+                                    .accessibilityAddTraits(row == model.picked ? .isSelected : [])
+                                    .id(row)
+                            }
+                        }
+                        .padding(.horizontal, -8)
+                    } else if !text.isEmpty {
                         Text(text).font(.system(size: 14)).lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -298,6 +325,7 @@ struct AnswerView: View {
             }
             .scrollIndicators(overflows ? .visible : .never)
             .onChange(of: fromTop) { if fromTop { proxy.scrollTo("all", anchor: .top) } }
+            .onChange(of: model.picked) { if let row = model.picked { proxy.scrollTo(row) } }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if model.asking && overflows {
                     Text("질문이 길어. 끝까지 스크롤해서 확인한 뒤 답해줘.").font(.system(size: 13, weight: .semibold))
@@ -378,12 +406,18 @@ final class InputView: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
+        let isArrow = event.keyCode == 125 || event.keyCode == 126
+        if isArrow, event.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]), model?.move(event.keyCode == 125 ? 1 : -1) == true { return }
+        // The last Korean letter of a command is still open here, and a picked row needs no second Enter.
+        let command = model.flatMap { model in model.picked.map { model.rows[$0].name } }
         if isReturn && hasMarkedText() {
             unmarkText()
             inputContext?.discardMarkedText()
             didChangeText()
-        } else if isReturn && !event.modifierFlags.contains(.shift) {
-            let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if command == nil { return }
+        }
+        if isReturn && !event.modifierFlags.contains(.shift) {
+            let text = command ?? string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
             string = ""
             didChangeText()
