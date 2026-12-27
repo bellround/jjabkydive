@@ -156,10 +156,10 @@ final class Panels {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.matchBackdrop() }  // after the windows have moved
             }
         }
-        // ponytail: a bar at rest is not checked when only the page behind it changes; add the user's scrolling if that shows
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self, self.box.isVisible || self.bar.isKeyWindow else { return }
-            self.matchBackdrop()
+        // The page behind the bar changes too. Nobody at the computer and nothing to read: no need to look.
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+            if let self, self.box.isVisible || idle < 5 { self.matchBackdrop() }
         }
         RunLoop.main.add(timer, forMode: .common)
         matchBackdrop()

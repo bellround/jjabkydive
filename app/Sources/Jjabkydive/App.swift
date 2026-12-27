@@ -605,6 +605,12 @@ func selfCheck() {
            "text already in its table cell is listed once")
     expect(AppDelegate.isPrivate("com.1password.1password") && AppDelegate.isPrivate("com.apple.Passwords") && !AppDelegate.isPrivate("com.google.Chrome"),
            "password apps are not sent along with a question")
+    let page = CGContext(data: nil, width: 64, height: 20, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    let black = Backdrop.average(page.makeImage()!) ?? 1
+    page.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    page.fill(CGRect(x: 0, y: 0, width: 64, height: 20))
+    expect(black < 0.05 && Backdrop.average(page.makeImage()!) ?? 0 > 0.95, "a white page counts as bright, a black one does not")
     expect(Backdrop.isLight(0.95, before: false) && !Backdrop.isLight(0.6, before: false) && Backdrop.isLight(0.6, before: true)
            && !Backdrop.isLight(0.2, before: true), "dark text on a light background only")
     expect(PanelModel.next(0, by: 1, of: 3) == 1 && PanelModel.next(2, by: 1, of: 3) == 0 && PanelModel.next(0, by: -1, of: 3) == 2
