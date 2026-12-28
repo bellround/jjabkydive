@@ -463,6 +463,23 @@ def live_app():
             pump(lambda: shown().startswith("/설정") and "/기록" not in shown(), 5, "the shorter list")
             app.entry.delete("1.0", "end")
             pump(lambda: not app.box.winfo_viewable(), 5, "the list going away")
+
+            # Without a list the arrow keys go through the sent messages, but leave a changed one alone.
+            typed = lambda: app.entry.get("1.0", "end-1c")
+            assert app.sent[-1] == "오래" and len(app.sent) > 1
+            app.entry.event_generate("<Up>")
+            pump(lambda: typed() == "오래", 5, "the last message")
+            app.entry.event_generate("<Up>")
+            pump(lambda: typed() == app.sent[-2], 5, "the message before it")
+            app.entry.event_generate("<Down>")
+            app.entry.event_generate("<Down>")
+            pump(lambda: typed() == "", 5, "the empty field again")
+            app.entry.insert("1.0", "mine")
+            app.entry.event_generate("<Up>")
+            pump(lambda: app.draft == "mine", 5, "the draft")
+            assert typed() == "mine"
+            app.entry.delete("1.0", "end")
+            pump(lambda: app.draft == "", 5, "the empty draft")
             app.send("/소넷")
             pump(lambda: app.settings["model"] == "sonnet" and "Sonnet" in shown(), 5, "the model command")
             app.send("/없음")

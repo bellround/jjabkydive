@@ -2,10 +2,18 @@ import AppKit
 import SwiftUI
 
 final class PanelModel: ObservableObject {
-    @Published var draft = "" { didSet { if draft != oldValue { onDraft(draft) } } }
+    @Published var draft = "" {
+        didSet {
+            guard draft != oldValue else { return }
+            dismissedSuggestions = false
+            onDraft(draft)
+        }
+    }
+    private var dismissedSuggestions = false
     @Published var answer = ""
-    @Published var commands = "" { didSet { rows = []; picked = nil } }  // shown in place of the answer, which stays as it is
-    @Published var rows: [(name: String, text: String)] = []  // the same as a list to pick from; set after `commands`
+    @Published var commands = "" { didSet { rows = []; picked = nil; heading = nil } }
+    @Published private(set) var rows: [(name: String, text: String)] = [] { didSet { onListChange() } }
+    private(set) var heading: String?
     @Published var picked: Int?
     @Published var status = ""
     @Published var drawing = false
@@ -14,15 +22,60 @@ final class PanelModel: ObservableObject {
     var onSend: (String) -> Void = { _ in }
     var onDraft: (String) -> Void = { _ in }
     var onEscape: () -> Void = {}
+    var onListChange: () -> Void = {}
+    var onDismiss: () -> Void = {}
+    weak var input: InputView?
+
+    func showSuggestions(_ items: [(name: String, text: String)], pickFirst: Bool, heading: String? = nil) {
+        commands = items.map(\.text).joined(separator: "\n")
+        self.heading = heading
+        rows = items
+        picked = pickFirst ? rows.indices.first : nil
+    }
+
+    /// Both Enter and a row click consume the list before editing or running a command.
+    func choose(_ name: String) {
+        guard rows.contains(where: { $0.name == name }), dismissSuggestions() else { return }
+        input?.clearDraft()
+        if !draft.isEmpty { draft = "" }
+        onSend(name)
+    }
+
+    /// A note shares the commands area but isn't a suggestion list.
+    func dismissSuggestions() -> Bool {
+        guard !rows.isEmpty else { return false }
+        dismissedSuggestions = true
+        commands = ""  // also clears rows and the pending Enter selection
+        onDismiss()
+        return true
+    }
 
     /// The row the arrow keys go to, around the ends.
     static func next(_ picked: Int?, by step: Int, of count: Int) -> Int {
         picked.map { ($0 + step + count) % count } ?? (step > 0 ? 0 : count - 1)
     }
 
+    private var sent: [String] = [], recalled: Int?
+
+    func remember(_ text: String) {
+        if sent.last != text { sent.append(text) }
+        recalled = nil
+    }
+
+    /// The message sent before (-1) or after (1) the one in the field. Nil when the arrow key should
+    /// move the cursor: the field holds something the user wrote or changed.
+    func recall(_ step: Int, from text: String) -> String? {
+        if let at = recalled, sent[at] == text {
+            recalled = at + step < sent.count ? max(0, at + step) : nil
+        } else if text.isEmpty, step < 0, !sent.isEmpty {
+            recalled = sent.count - 1
+        } else { return nil }
+        return recalled.map { sent[$0] } ?? ""
+    }
+
     /// False when there is no list, so the arrow key moves the cursor as usual.
     func move(_ step: Int) -> Bool {
-        if rows.isEmpty { onDraft(draft) }  // an answer may have taken its place
+        if rows.isEmpty && !dismissedSuggestions { onDraft(draft) }  // an answer may have taken its place
         guard !rows.isEmpty else { return false }
         picked = Self.next(picked, by: step, of: rows.count)
         return true
@@ -40,6 +93,11 @@ class SoftPanel: NSPanel {
     private var growsUp = false
     var maxHeight: CGFloat = 480 { didSet { if maxHeight != oldValue { grow(to: wanted) } } }
     var onMove: () -> Void = {}
+    var onLoseKey: () -> Void = {}
+    override func resignKey() {
+        super.resignKey()
+        onLoseKey()
+    }
     /// Dragging: whether a press here starts one, then the distance from its start, then nil at the end.
     var canDrag: (NSEvent) -> Bool = { _ in true }
     var onDrag: (CGSize?) -> Void = { _ in }
@@ -81,6 +139,8 @@ class SoftPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        // Never turn a task's synthetic press into a row action or panel drag.
+        if event.type == .leftMouseDown, event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Actions.marker { return }
         switch event.type {
         case .leftMouseDown where canDrag(event):
             // Kept from the views, whose own mouse tracking would swallow the drag.
@@ -142,7 +202,8 @@ final class Panels {
 
     init() {
         bar.fill(CommandView(model: model) { [bar] in bar.grow(to: $0) })
-        box.fill(AnswerView(model: model, maxHeight: { [box] in box.maxHeight }) { [box] in box.grow(to: $0) })
+        box.installAnswer(model) { [box] in box.grow(to: $0) }
+        model.onListChange = { [weak self] in self?.updateMouseHandling() }
         bar.onMove = { [weak self] in self?.placeBox() }
         // With text in the field, a drag on it selects text; its margin still moves the bar.
         bar.canDrag = { [model, bar] event in
@@ -244,7 +305,14 @@ final class Panels {
     }
 
     var passThrough = false {
-        didSet { [bar, box, history].forEach { $0.ignoresMouseEvents = passThrough } }
+        didSet { updateMouseHandling() }
+    }
+
+    private func updateMouseHandling() {
+        let ignoreChat = passThrough && model.rows.isEmpty
+        bar.ignoresMouseEvents = ignoreChat
+        history.ignoresMouseEvents = passThrough
+        box.ignoresMouseEvents = ignoreChat
     }
 
     /// Stays until `linger` or `hideBox`.
@@ -270,9 +338,14 @@ final class Panels {
         }
     }
 
-    func hideBox() {
+    func hideBox(immediately: Bool = false) {
+        if !model.rows.isEmpty { model.commands = "" }
         hideTimer?.invalidate()
         hideTimer = nil
+        if immediately {
+            box.orderOut(nil)
+            return
+        }
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.25; box.animator().alphaValue = 0 }, completionHandler: { [box] in
             if box.alphaValue == 0 { box.orderOut(nil) }  // not when it was shown again meanwhile
         })
@@ -317,11 +390,85 @@ struct CommandView: View {
     }
 }
 
+extension SoftPanel {
+    func installAnswer(_ model: PanelModel, onHeight: @escaping (CGFloat) -> Void) {
+        canDrag = { [model] _ in model.rows.isEmpty }
+        acceptsMouseMovedEvents = true
+        fill(AnswerView(model: model, maxHeight: { [weak self] in self?.maxHeight ?? 480 }, onHeight: onHeight))
+    }
+}
+
+/// A native, non-focusable hit target above the SwiftUI label. AppKit tracks
+/// release inside the button and passes wheel events to the enclosing scroll view.
+private final class RowButton: NSButton {
+    weak var model: PanelModel?
+    var command = ""
+    override var acceptsFirstResponder: Bool { false }
+    override var needsPanelToBecomeKey: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
+    @objc func choose() { model?.choose(command) }
+}
+
+/// --check-command-click: lay out the real answer panel without ordering it
+/// onscreen, posting events, moving the pointer, or running any app commands.
+func checkCommandClick() -> Bool {
+    let panel = SoftPanel(takesKeys: false), model = PanelModel()
+    model.draft = "/"
+    model.showSuggestions([("/설정", "settings"), ("/기록", "history")], pickFirst: true)
+    var sent = [String]()
+    model.onSend = { sent.append($0) }
+    panel.setContentSize(NSSize(width: SoftPanel.width, height: 120))
+    panel.installAnswer(model) { _ in }
+    guard let host = panel.contentView else { return false }
+    host.layoutSubtreeIfNeeded()
+    panel.displayIfNeeded()
+    // Probe the blank trailing edge, not just the label, of the unselected row.
+    for y in 1..<Int(host.bounds.height) {
+        let point = NSPoint(x: host.bounds.maxX - 24, y: CGFloat(y))
+        guard let button = host.hitTest(point) as? RowButton, button.command == "/기록" else { continue }
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
+                                           windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
+              !panel.canBecomeKey, !panel.ignoresMouseEvents, !panel.canDrag(down), button.acceptsFirstMouse(for: down),
+              host.hitTest(NSPoint(x: 24, y: point.y)) === button else { return false }
+        button.performClick(nil)
+        return sent == ["/기록"] && model.rows.isEmpty && model.draft.isEmpty && panel.canDrag(down)
+    }
+    return false
+}
+
+private struct RowTarget: NSViewRepresentable {
+    let model: PanelModel
+    let name: String
+    let label: String
+
+    func makeNSView(context: Context) -> RowButton {
+        let button = RowButton(frame: .zero)
+        button.isBordered = false
+        button.title = ""
+        button.target = button
+        button.action = #selector(RowButton.choose)
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return button
+    }
+
+    func updateNSView(_ button: RowButton, context: Context) {
+        button.model = model
+        button.command = name
+        button.setAccessibilityLabel(label)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: RowButton, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
 struct AnswerView: View {
     @ObservedObject var model: PanelModel
     let maxHeight: () -> CGFloat
     let onHeight: (CGFloat) -> Void
     @State private var overflows = false
+    @State private var hovered: String?
 
     private var fromTop: Bool { model.finished || model.asking || !model.commands.isEmpty }
     private var text: String { model.commands.isEmpty ? model.answer : model.commands }
@@ -331,14 +478,24 @@ struct AnswerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if !model.rows.isEmpty {
+                        if let heading = model.heading { Text(heading).font(.system(size: 14)) }
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(model.rows.indices, id: \.self) { row in
-                                Text(model.rows[row].text).font(.system(size: 14))
+                            ForEach(Array(model.rows.enumerated()), id: \.element.name) { row, item in
+                                let selected = row == model.picked
+                                let over = hovered == item.name
+                                Text(item.text).font(.system(size: 14))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(.primary.opacity(row == model.picked ? 0.2 : 0), in: .rect(cornerRadius: 7))
+                                    .background(.primary.opacity(selected ? 0.2 : over ? 0.1 : 0), in: .rect(cornerRadius: 7))
+                                    .accessibilityHidden(true)
+                                    .overlay { RowTarget(model: model, name: item.name, label: item.text) }
+                                    .contentShape(Rectangle())
+                                    .onHover { inside in
+                                        if inside { hovered = item.name } else if hovered == item.name { hovered = nil }
+                                    }
+                                    .onDisappear { if hovered == item.name { hovered = nil } }
                                     .accessibilityAddTraits(row == model.picked ? .isSelected : [])
-                                    .id(row)
+                                    .id(item.name)
                             }
                         }
                         .padding(.horizontal, -8)
@@ -361,7 +518,9 @@ struct AnswerView: View {
             }
             .scrollIndicators(overflows ? .visible : .never)
             .onChange(of: fromTop) { if fromTop { proxy.scrollTo("all", anchor: .top) } }
-            .onChange(of: model.picked) { if let row = model.picked { proxy.scrollTo(row) } }
+            .onChange(of: model.picked) {
+                if let row = model.picked, model.rows.indices.contains(row) { proxy.scrollTo(model.rows[row].name) }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if model.asking && overflows {
                     Text("질문이 길어. 끝까지 스크롤해서 확인한 뒤 답해줘.").font(.system(size: 13, weight: .semibold))
@@ -389,6 +548,7 @@ struct CommandInput: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let view = InputView()
+        model.input = view
         view.delegate = context.coordinator
         view.model = model
         view.font = .systemFont(ofSize: 15)
@@ -435,6 +595,15 @@ struct CommandInput: NSViewRepresentable {
 final class InputView: NSTextView {
     weak var model: PanelModel?
 
+    func clearDraft() {
+        if hasMarkedText() {
+            unmarkText()
+            inputContext?.discardMarkedText()
+        }
+        string = ""
+        didChangeText()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
@@ -444,8 +613,20 @@ final class InputView: NSTextView {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         let isArrow = event.keyCode == 125 || event.keyCode == 126
         if isArrow, event.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]), model?.move(event.keyCode == 125 ? 1 : -1) == true { return }
+        if isArrow, event.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]), !hasMarkedText(),
+           let text = model?.recall(event.keyCode == 125 ? 1 : -1, from: string) {
+            string = text
+            didChangeText()
+            setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            scrollRangeToVisible(selectedRange())
+            return
+        }
         // The last Korean letter of a command is still open here, and a picked row needs no second Enter.
         let command = model.flatMap { model in model.picked.map { model.rows[$0].name } }
+        if isReturn, !event.modifierFlags.contains(.shift), let command {
+            model?.choose(command)
+            return
+        }
         if isReturn && hasMarkedText() {
             unmarkText()
             inputContext?.discardMarkedText()
@@ -453,12 +634,12 @@ final class InputView: NSTextView {
             if command == nil { return }
         }
         if isReturn && !event.modifierFlags.contains(.shift) {
-            let text = command ?? string.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
-            string = ""
-            didChangeText()
+            clearDraft()
             model?.onSend(text)
-        } else if event.keyCode == 53 && !hasMarkedText() {
+        } else if event.keyCode == 53 && (!hasMarkedText() || model?.rows.isEmpty == false) {
+            guard !event.isARepeat else { return }
             model?.onEscape()
         } else {
             super.keyDown(with: event)

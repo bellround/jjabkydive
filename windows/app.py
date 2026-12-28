@@ -150,6 +150,7 @@ class App:
         self.answering = self.menu_wanted = False
         self.status = self.listing = ""  # listing: commands shown in place of the answer
         self.rows, self.picked = [], None  # the commands in it to pick from
+        self.sent, self.recalled = [text for _, kind, text in read_history(folder / "history") if kind == "ask"], None
         self.last_user, self.hide_at, self.draft, self.windows = 0, 0.0, "", set()
         self.marks, self.history, self.drag = [], None, None
 
@@ -402,12 +403,27 @@ class App:
         self.label.see(f"{(row or 0) + 1}.0")
 
     def move(self, step: int):
-        """The arrow keys go through the list, around its ends. Without one they move the cursor as usual."""
+        """The arrow keys go through the list, around its ends. Without one, through the sent messages."""
         if not (self.listing and self.rows):
             self.suggest()  # an answer may have taken its place
         if not (self.listing and self.rows):
-            return None
+            return self.recall(step)
         self.pick((0 if step > 0 else len(self.rows) - 1) if self.picked is None else (self.picked + step) % len(self.rows))
+        return "break"
+
+    def recall(self, step: int):
+        """The message sent before (-1) or after (1) the one in the field. The cursor moves in a text the user wrote or changed."""
+        text = self.entry.get("1.0", "end-1c")
+        if self.recalled is not None and self.sent[self.recalled] == text:
+            at = max(0, self.recalled + step)
+            self.recalled = at if at < len(self.sent) else None
+        elif not text and step < 0 and self.sent:
+            self.recalled = len(self.sent) - 1
+        else:
+            return None
+        self.entry.delete("1.0", "end")
+        self.entry.insert("1.0", "" if self.recalled is None else self.sent[self.recalled])
+        self.entry.see("insert")
         return "break"
 
     def unlist(self):
@@ -456,6 +472,9 @@ class App:
             self.give_back()
             self.post({"type": "reply", "id": number, "task": self.task, "text": text})
             return
+        if self.sent[-1:] != [text]:  # replies are left out: an old "yes" must not be two keys away from the next question
+            self.sent.append(text)
+        self.recalled = None
         self.safety.block()  # the old task must not act any more, whatever agent.py does
         self.task += 1
         self.busy, self.menu_wanted, self.safety.needs_look, task = True, False, False, self.task

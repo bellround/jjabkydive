@@ -12,6 +12,12 @@ enum Main {
 
     static func main() {
         if CommandLine.arguments.contains("--self-check") { selfCheck(); return }
+        if CommandLine.arguments.contains("--check-command-click") {
+            _ = NSApplication.shared
+            guard checkCommandClick() else { print("FAILED command row hit testing"); exit(1) }
+            print("ok command row hit testing")
+            return
+        }
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
         let delegate = AppDelegate()
@@ -58,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let panels = Panels(), marks = Marks(), drawing = Drawing(), bridge = Bridge(), actions = Actions()
     private var item: NSStatusItem!
     private var tap: CFMachPort?
+    private var clickMonitors: [Any] = []
     private var hotKeyRef: EventHotKeyRef?, drawKeyRef: EventHotKeyRef?
     private var task = 0, busy = false
     private var approval: Int? { didSet { view.asking = approval != nil } }  // id of the question waiting for an answer
@@ -93,7 +100,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         view.onSend = { [weak self] in self?.send($0) }
         view.onDraft = { [weak self] in self?.suggest($0) }
-        view.onEscape = { [weak self] in self?.escape() }
+        view.onEscape = { [weak self] in self?.handleEscape() }
+        view.onDismiss = { [weak self] in
+            guard let self, !self.busy else { return } // uncover the live answer/status while working
+            self.panels.hideBox(immediately: true)
+        }
+        panels.bar.onLoseKey = { [weak self] in
+            guard let self, !self.view.rows.isEmpty else { return }
+            // A non-key panel may be tracking a row press until mouse-up.
+            if NSEvent.pressedMouseButtons & 1 != 0, self.panels.box.frame.contains(NSEvent.mouseLocation) { return }
+            _ = self.view.dismissSuggestions()
+        }
+        let record = HistoryModel()
+        record.reload()
+        record.entries.filter { $0.kind == .ask }.forEach { view.remember($0.text) }
+        watchOutsideClicks()
         bridge.onMessage = { [weak self] in self?.receive($0) }
         bridge.onExit = { [weak self] in
             guard let self, self.busy else { return }
@@ -135,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ note: Notification) {
+        clickMonitors.forEach { NSEvent.removeMonitor($0) }
         actions.safety.block()
         // Not longer than this: an action in the queue may itself be waiting for the main thread.
         let returned = DispatchSemaphore(value: 0)
@@ -230,10 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func suggest(_ draft: String) {
         if approval == nil, let found = Self.matching(draft) {
-            let rows = list(found)
-            view.commands = rows.map(\.text).joined(separator: "\n")
-            view.rows = rows
-            view.picked = found.isEmpty ? nil : 0  // Enter must not run something that was not typed
+            view.showSuggestions(list(found), pickFirst: !found.isEmpty)
             panels.showBox()
         } else if !view.commands.isEmpty {
             view.commands = ""
@@ -256,8 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let command = found.first(where: { $0.name == text }) {
             command.run(self)
         } else if approval == nil {
-            let all = list(found).map(\.text).joined(separator: "\n")
-            note(found.isEmpty ? "\(text) 명령은 없어.\n\n\(all)" : all, 12)
+            // Even the help shown after an incomplete command is an interactive list.
+            view.showSuggestions(list(found), pickFirst: false, heading: found.isEmpty ? "\(text) 명령은 없어." : nil)
+            panels.showBox()
         } else { return false }
         return true
     }
@@ -275,6 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             post(["type": "reply", "id": id, "task": task, "text": text])
             return
         }
+        view.remember(text)  // not a reply: an old "yes" must not be two keys away from the next question
         actions.safety.block()  // the old task must not act any more, whatever Python does
         task += 1
         menuWanted = false
@@ -386,6 +407,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.status = ""
     }
 
+    private func handleEscape() {
+        if !view.dismissSuggestions() { escape() }
+    }
+
     private func escape() {
         if drawing.isActive {
             stopDrawing()
@@ -409,7 +434,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func toggle() {
         actions.safety.inputSeen()
-        panels.bar.isVisible && panels.bar.isKeyWindow ? panels.bar.orderOut(nil) : panels.openBar()
+        if panels.bar.isVisible && panels.bar.isKeyWindow {
+            _ = view.dismissSuggestions()
+            panels.bar.orderOut(nil)
+        } else { panels.openBar() }
     }
 
     private func receive(_ message: [String: Any]) {
@@ -537,6 +565,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Watching the user's own input
 
+    /// Observe the actual receiving window, even when idle or without a session tap.
+    private func watchOutsideClicks() {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            if let self, event.window !== self.panels.box,
+               event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Actions.marker {
+                _ = self.view.dismissSuggestions()
+            }
+            return event
+        }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
+            guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Actions.marker else { return }
+            _ = self?.view.dismissSuggestions()
+        }
+        clickMonitors = [local, global].compactMap { $0 }
+    }
+
     private func startTap() -> Bool {
         if let tap { return CGEvent.tapIsEnabled(tap: tap) }
         let types: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .scrollWheel]
@@ -563,7 +608,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch type {
         case .keyDown:
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
-            if code == kVK_Escape, atTarget || panels.bar.isKeyWindow { escape(); return false }
+            if code == kVK_Escape, atTarget || panels.bar.isKeyWindow {
+                if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { handleEscape() }
+                return false
+            }
             let pressed = event.flags.intersection([.maskControl, .maskShift, .maskAlternate, .maskCommand])
             if !atTarget || panels.bar.isKeyWindow || (code == hotKey.code && pressed == hotKey.flags) { safety.inputSeen() } else { safety.intervened() }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel:
@@ -681,6 +729,47 @@ func selfCheck() {
     expect(PanelModel.next(0, by: 1, of: 3) == 1 && PanelModel.next(2, by: 1, of: 3) == 0 && PanelModel.next(0, by: -1, of: 3) == 2
            && PanelModel.next(nil, by: 1, of: 3) == 0 && PanelModel.next(nil, by: -1, of: 3) == 2, "the arrow keys go through the commands")
     let names = { AppDelegate.matching($0)?.map(\.name) }
+    let past = PanelModel()
+    expect(past.recall(-1, from: "") == nil, "nothing sent yet")
+    ["one", "two", "two"].forEach(past.remember)
+    expect(past.recall(1, from: "") == nil && past.recall(-1, from: "") == "two" && past.recall(-1, from: "two") == "one"
+           && past.recall(-1, from: "one") == "one" && past.recall(1, from: "one") == "two" && past.recall(1, from: "two") == "",
+           "the arrow keys go through the sent messages")
+    expect(past.recall(-1, from: "") == "two" && past.recall(-1, from: "two!") == nil && past.recall(-1, from: "mine") == nil,
+           "a text the user wrote or changed stays")
+    let field = InputView()
+    field.model = past
+    let press = { (code: UInt16) in
+        field.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: 0, windowNumber: 0,
+                                             context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!)
+        return field.string
+    }
+    expect([126, 126, 125, 125].map(press) == ["two", "one", "two", ""], "the arrow keys fill the field")
+    let suggestions = PanelModel()
+    suggestions.answer = "answer"
+    suggestions.status = "working"
+    suggestions.onDraft = { [weak suggestions] draft in
+        guard let rows = names(draft) else { return }
+        suggestions?.showSuggestions(rows.map { ($0, $0) }, pickFirst: false)
+    }
+    suggestions.draft = "/"
+    expect(suggestions.move(1) && suggestions.picked == 0 && suggestions.dismissSuggestions(), "dismiss a selected slash list")
+    expect(suggestions.commands.isEmpty && suggestions.rows.isEmpty && suggestions.picked == nil && suggestions.draft == "/"
+           && suggestions.answer == "answer" && suggestions.status == "working", "dismissal preserves input and ongoing work")
+    suggestions.draft = "/"
+    expect(!suggestions.move(1) && !suggestions.dismissSuggestions(), "unchanged draft stays closed and releases Escape")
+    suggestions.draft = "/설"
+    expect(suggestions.rows.first?.name == "/설정", "editing restores suggestions")
+    suggestions.commands = "note"
+    expect(!suggestions.dismissSuggestions() && suggestions.commands == "note", "a note is not a suggestion list")
+    var sentCommands = [String]()
+    suggestions.onSend = { sentCommands.append($0) }
+    suggestions.showSuggestions([("/설정", "settings"), ("/기록", "history")], pickFirst: false, heading: "unknown command")
+    suggestions.choose("/종료")
+    suggestions.choose("/기록")
+    suggestions.choose("/기록")
+    expect(sentCommands == ["/기록"] && suggestions.rows.isEmpty && suggestions.heading == nil && suggestions.draft.isEmpty,
+           "help rows consume exactly one valid selection and clear the draft")
     expect(HotKey.mathbong.allSatisfy { key in
         !HotKey.original.contains { $0.code == key.code && $0.carbon == key.carbon }
     } && HotKey.mathbong[0].carbon == (controlKey | optionKey | shiftKey), "Mathbong shortcuts do not overlap the original app")
