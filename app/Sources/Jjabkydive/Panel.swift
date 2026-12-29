@@ -4,22 +4,36 @@ import SwiftUI
 final class PanelModel: ObservableObject {
     @Published var draft = "" {
         didSet {
-            guard draft != oldValue else { return }
-            dismissedSuggestions = false
+            guard dismissal.edited(from: oldValue, to: draft) else { return }
             onDraft(draft)
         }
     }
-    private var dismissedSuggestions = false
+    private var dismissal = SuggestionDismissal()
+    private var dismissedSuggestions: Bool { dismissal.dismissed }
+    private var suggestionSource: String?
+    private(set) var listRevision = 0
     @Published var answer = ""
-    @Published var commands = "" { didSet { rows = []; picked = nil; heading = nil } }
+    @Published var commands = "" { didSet {
+        listRevision &+= 1
+        suggestionSource = nil
+        rows = []; picked = nil; heading = nil
+    } }
     @Published private(set) var rows: [(name: String, text: String)] = [] { didSet { onListChange() } }
     private(set) var heading: String?
     @Published var picked: Int?
     @Published var status = ""
     @Published var drawing = false
-    @Published var asking = false  // the answer is an approval question
+    @Published var focusOnly = false
+    @Published var job: TaskUI?
+    @Published var marked = false
+    var hasDraft: Bool { marked || !draft.isEmpty || input?.hasMarkedText() == true || input?.string.isEmpty == false }
+    var asking: Bool { job?.approval != nil }
+    var onPause: (Int) -> Void = { _ in }
+    var onStop: (Int) -> Void = { _ in }
+    var onDecision: (Int, Int, Bool) -> Void = { _, _, _ in }
     @Published var finished = false  // a finished answer is read from the top
     var onSend: (String) -> Void = { _ in }
+    var onAskLocked: () -> Void = {}
     var onDraft: (String) -> Void = { _ in }
     var onEscape: () -> Void = {}
     var onListChange: () -> Void = {}
@@ -27,15 +41,35 @@ final class PanelModel: ObservableObject {
     weak var input: InputView?
 
     func showSuggestions(_ items: [(name: String, text: String)], pickFirst: Bool, heading: String? = nil) {
+        guard job == nil, !dismissedSuggestions else { return }
         commands = items.map(\.text).joined(separator: "\n")
+        suggestionSource = draft
         self.heading = heading
         rows = items
         picked = pickFirst ? rows.indices.first : nil
     }
 
+    /// Check before changing the native buffer, marked range or selection.
+    func permitsSend(_ text: String) -> Bool {
+        switch DraftRoute.classify(text, commands: AppDelegate.commands.map(\.name), dismissed: dismissedSuggestions,
+                                   marked: marked || input?.hasMarkedText() == true) {
+        case .local, .ask: return true
+        case .locked: onAskLocked()
+        case .help: onDraft(draft)
+        case .stale: break
+        }
+        return false
+    }
+
     /// Both Enter and a row click consume the list before editing or running a command.
-    func choose(_ name: String) {
-        guard rows.contains(where: { $0.name == name }), dismissSuggestions() else { return }
+    func choose(_ name: String, revision: Int? = nil) {
+        guard DraftAction.suggestion(job: job) == .choose else { return }
+        let route = DraftRoute.selection(name, commands: AppDelegate.commands.map(\.name), rows: rows.map(\.name),
+                                         source: suggestionSource, draft: draft, editor: input?.string ?? draft,
+                                         dismissed: dismissedSuggestions, marked: marked || input?.hasMarkedText() == true,
+                                         revision: revision ?? listRevision, current: listRevision)
+        if route == .locked { onAskLocked(); return }
+        guard route == .local, dismissSuggestions() else { return }
         input?.clearDraft()
         if !draft.isEmpty { draft = "" }
         onSend(name)
@@ -44,10 +78,18 @@ final class PanelModel: ObservableObject {
     /// A note shares the commands area but isn't a suggestion list.
     func dismissSuggestions() -> Bool {
         guard !rows.isEmpty else { return false }
-        dismissedSuggestions = true
+        dismissal.dismiss()
         commands = ""  // also clears rows and the pending Enter selection
         onDismiss()
         return true
+    }
+
+    /// Only the user's Open Input command, not focus restoration or a redraw.
+    func reopenSuggestions() {
+        guard dismissedSuggestions, job == nil, !marked, input?.hasMarkedText() != true,
+              (input?.string ?? draft).utf8.elementsEqual(draft.utf8) else { return }
+        dismissal.reopen()
+        onDraft(draft)
     }
 
     /// The row the arrow keys go to, around the ends.
@@ -65,6 +107,7 @@ final class PanelModel: ObservableObject {
     /// The message sent before (-1) or after (1) the one in the field. Nil when the arrow key should
     /// move the cursor: the field holds something the user wrote or changed.
     func recall(_ step: Int, from text: String) -> String? {
+        guard job == nil else { return nil }
         if let at = recalled, sent[at] == text {
             recalled = at + step < sent.count ? max(0, at + step) : nil
         } else if text.isEmpty, step < 0, !sent.isEmpty {
@@ -75,6 +118,7 @@ final class PanelModel: ObservableObject {
 
     /// False when there is no list, so the arrow key moves the cursor as usual.
     func move(_ step: Int) -> Bool {
+        guard job == nil else { return false }
         if rows.isEmpty && !dismissedSuggestions { onDraft(draft) }  // an answer may have taken its place
         guard !rows.isEmpty else { return false }
         picked = Self.next(picked, by: step, of: rows.count)
@@ -94,7 +138,14 @@ class SoftPanel: NSPanel {
     var maxHeight: CGFloat = 480 { didSet { if maxHeight != oldValue { grow(to: wanted) } } }
     var onMove: () -> Void = {}
     var onLoseKey: () -> Void = {}
+    var willLoseKey: () -> Void = {}
+    var onGainKey: () -> Void = {}
+    override func becomeKey() {
+        super.becomeKey()
+        onGainKey()
+    }
     override func resignKey() {
+        willLoseKey()
         super.resignKey()
         onLoseKey()
     }
@@ -140,7 +191,7 @@ class SoftPanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         // Never turn a task's synthetic press into a row action or panel drag.
-        if event.type == .leftMouseDown, event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Actions.marker { return }
+        if [.leftMouseDown, .leftMouseUp, .keyDown].contains(event.type), event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Actions.marker { return }
         switch event.type {
         case .leftMouseDown where canDrag(event):
             // Kept from the views, whose own mouse tracking would swallow the drag.
@@ -205,9 +256,12 @@ final class Panels {
         box.installAnswer(model) { [box] in box.grow(to: $0) }
         model.onListChange = { [weak self] in self?.updateMouseHandling() }
         bar.onMove = { [weak self] in self?.placeBox() }
+        bar.willLoseKey = { [model] in model.input?.savePosition() }
+        bar.onGainKey = { [model] in model.input?.restorePosition() }
         // With text in the field, a drag on it selects text; its margin still moves the bar.
         bar.canDrag = { [model, bar] event in
-            model.draft.isEmpty || !(bar.contentView?.hitTest(event.locationInWindow) is NSTextView)
+            guard event.locationInWindow.y > 42 else { return false }
+            return !model.hasDraft || !(bar.contentView?.hitTest(event.locationInWindow) is NSTextView)
         }
         for panel in [bar, box] { panel.onDrag = { [weak self] in self?.drag($0) } }
         settle()
@@ -227,10 +281,11 @@ final class Panels {
     }
 
     private func matchBackdrop() {
-        guard !looking else { return }
+        guard !looking, !model.focusOnly else { return }
         looking = true
         Task { @MainActor [weak self, bar, box] in
             for panel in [bar, box] where panel.isVisible {
+                if self?.model.focusOnly != false { break }
                 if let brightness = await Backdrop.brightness(behind: panel.frame) { panel.light = Backdrop.isLight(brightness, before: panel.light) }
             }
             self?.looking = false
@@ -295,7 +350,7 @@ final class Panels {
 
     /// Hands the keyboard back to the app in front. A window only gives up key status when it leaves the screen.
     func releaseKey() {
-        guard bar.isKeyWindow else { return }
+        guard bar.isKeyWindow, !model.hasDraft else { return }
         bar.orderOut(nil)
         bar.orderFrontRegardless()
     }
@@ -316,22 +371,22 @@ final class Panels {
     }
 
     /// Stays until `linger` or `hideBox`.
-    func showBox() {
+    func showBox(refreshBackdrop: Bool = true) {
         hideTimer?.invalidate()
         hideTimer = nil
         box.alphaValue = 1
         if !box.isVisible {
             box.light = bar.light  // most likely the same, until it has been looked at
             box.orderFrontRegardless()
-            matchBackdrop()
+            if refreshBackdrop { matchBackdrop() }
         }
     }
 
     static func readingTime(_ text: String) -> TimeInterval { min(max(5, 3 + Double(text.count) / 9), 40) }
 
     /// Shows the box long enough to read, then lets it fade. Waits while the pointer rests on it.
-    func linger(_ seconds: TimeInterval? = nil) {
-        showBox()
+    func linger(_ seconds: TimeInterval? = nil, refreshBackdrop: Bool = true) {
+        showBox(refreshBackdrop: refreshBackdrop)
         hideTimer = .scheduledTimer(withTimeInterval: seconds ?? Self.readingTime(model.answer), repeats: false) { [weak self] _ in
             guard let self else { return }
             self.box.frame.contains(NSEvent.mouseLocation) ? self.linger(2) : self.hideBox()
@@ -376,23 +431,53 @@ struct CommandView: View {
     let onHeight: (CGFloat) -> Void
     @State private var inputHeight: CGFloat = 20
 
+    private var progress: String {
+        guard let job = model.job else { return "" }
+        if job.paused { return TaskUI.pauseNotice }
+        return job.progressLabel
+    }
+
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            if model.draft.isEmpty {
-                Text(model.drawing ? "화면에 그리고 물어봐" : "무엇을 도와줄까?").foregroundStyle(.secondary).font(.system(size: 15)).allowsHitTesting(false)
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .topLeading) {
+                if model.draft.isEmpty && !model.marked {
+                    Text(RequestLabels.prompt(drawing: model.drawing)).foregroundStyle(.secondary).font(.system(size: 15)).allowsHitTesting(false)
+                }
+                CommandInput(model: model, height: $inputHeight).frame(height: inputHeight)
             }
-            CommandInput(model: model, height: $inputHeight).frame(height: inputHeight)
+            if !progress.isEmpty {
+                Label(progress, systemImage: model.job?.paused == true ? "pause.circle.fill" : "circle.dotted")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .lineLimit(1).frame(height: 16).help(progress)
+            }
+            HStack(spacing: 8) {
+                if let job = model.job {
+                    Text(job.path).lineLimit(1).truncationMode(.middle).help(job.path).layoutPriority(-1)
+                    Spacer(minLength: 0)
+                    if !job.paused {
+                        Button("일시 정지") { model.onPause(job.id) }
+                    }
+                    Button("중지", role: .destructive) { model.onStop(job.id) }
+                } else {
+                    Toggle(TaskUI.askLocked ? "포커스 영역만 읽기" : "이 영역만 읽기", isOn: $model.focusOnly).toggleStyle(.checkbox)
+                        .disabled(TaskUI.askLocked)
+                        .help(TaskUI.askLocked ? "AI 요청이 중단되어 읽기 범위를 선택할 수 없어." : "다음 요청부터 포커스한 요소 안의 텍스트만 읽어. 그림과 사진은 보내지 않아.")
+                    Spacer()
+                    Text(TaskUI.askLocked ? RequestLabels.locked : (model.focusOnly ? "포커스 영역 · 사진 제외" : "현재 창")).foregroundStyle(.secondary)
+                }
+            }
+            .font(.system(size: 12, weight: .medium)).controlSize(.small).frame(height: 24).focusable(false)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 18)
         .modifier(Paper(radius: 26))
-        .onChange(of: inputHeight, initial: true) { onHeight(inputHeight + 36) }
+        .onChange(of: inputHeight + (progress.isEmpty ? 68 : 92), initial: true) { _, height in onHeight(height) }
     }
 }
 
 extension SoftPanel {
     func installAnswer(_ model: PanelModel, onHeight: @escaping (CGFloat) -> Void) {
-        canDrag = { [model] _ in model.rows.isEmpty }
+        canDrag = { [model] _ in model.rows.isEmpty && !model.asking }
         acceptsMouseMovedEvents = true
         fill(AnswerView(model: model, maxHeight: { [weak self] in self?.maxHeight ?? 480 }, onHeight: onHeight))
     }
@@ -403,11 +488,18 @@ extension SoftPanel {
 private final class RowButton: NSButton {
     weak var model: PanelModel?
     var command = ""
+    var revision = 0
+    private var pressedRevision: Int?
+    override func mouseDown(with event: NSEvent) {
+        pressedRevision = revision
+        defer { pressedRevision = nil }
+        super.mouseDown(with: event)
+    }
     override var acceptsFirstResponder: Bool { false }
     override var needsPanelToBecomeKey: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
-    @objc func choose() { model?.choose(command) }
+    @objc func choose() { model?.choose(command, revision: pressedRevision ?? revision) }
 }
 
 /// --check-command-click: lay out the real answer panel without ordering it
@@ -455,6 +547,7 @@ private struct RowTarget: NSViewRepresentable {
     func updateNSView(_ button: RowButton, context: Context) {
         button.model = model
         button.command = name
+        button.revision = model.listRevision
         button.setAccessibilityLabel(label)
     }
 
@@ -477,6 +570,20 @@ struct AnswerView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
+                    if let job = model.job {
+                        if let id = job.approval {
+                            if !job.target.isEmpty { Text("대상 · " + job.target).font(.headline).fixedSize(horizontal: false, vertical: true) }
+                            if !job.preview.isEmpty {
+                                Button(job.expanded ? "전체 미리보기 접기" : "전체 미리보기 펼치기") {
+                                    guard model.job?.id == job.id, model.job?.approval == id else { return }
+                                    model.job?.expanded.toggle()
+                                }
+                                Text(verbatim: job.preview).font(.body).lineLimit(job.expanded ? nil : 3)
+                                    .fixedSize(horizontal: false, vertical: true).padding(10)
+                                    .background(.primary.opacity(0.09), in: .rect(cornerRadius: 8))
+                            }
+                        }
+                    }
                     if !model.rows.isEmpty {
                         if let heading = model.heading { Text(heading).font(.system(size: 14)) }
                         VStack(alignment: .leading, spacing: 0) {
@@ -503,7 +610,16 @@ struct AnswerView: View {
                         Text(text).font(.system(size: 14)).lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if !model.status.isEmpty && model.commands.isEmpty {
+                    if let job = model.job, let id = job.approval {
+                        HStack {
+                            Button("거절") { model.onDecision(job.id, id, false) }
+                            Button("승인") { model.onDecision(job.id, id, true) }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                    if let job = model.job, job.paused, !job.evidence.isEmpty {
+                        Text(job.evidence).font(.system(size: 13)).foregroundStyle(.secondary)
+                    }
+                    if !model.status.isEmpty && model.commands.isEmpty && (model.job?.paused != true || text.isEmpty) {
                         Text(model.status + "…").font(.system(size: 13)).foregroundStyle(.secondary)
                     }
                 }
@@ -568,9 +684,8 @@ struct CommandInput: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? InputView, view.string != model.draft, !view.hasMarkedText() else { return }
-        view.string = model.draft
-        context.coordinator.measure(view)
+        // The native editor owns the buffer. A progress redraw must never write
+        // an older snapshot into an active input context.
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -579,6 +694,7 @@ struct CommandInput: NSViewRepresentable {
 
         func textDidChange(_ note: Notification) {
             guard let view = note.object as? InputView else { return }
+            parent.model.marked = view.hasMarkedText()
             parent.model.draft = view.string
             measure(view)
         }
@@ -594,8 +710,52 @@ struct CommandInput: NSViewRepresentable {
 
 final class InputView: NSTextView {
     weak var model: PanelModel?
+    private struct Position {
+        let buffer: String
+        let ranges: [NSValue]
+        let origin: NSPoint
+        let marked: NSRange
+    }
+    private var position: Position?
+
+    func savePosition() {
+        position = Position(buffer: string, ranges: selectedRanges,
+                            origin: enclosingScrollView?.contentView.bounds.origin ?? .zero, marked: markedRange())
+    }
+
+    func restorePosition() {
+        defer { position = nil }
+        guard let saved = position, saved.buffer.utf8.elementsEqual(string.utf8) else { return }
+        let mark = saved.marked
+        if !hasMarkedText(), mark.location != NSNotFound, mark.length > 0,
+           NSMaxRange(mark) <= string.utf16.count, let selection = saved.ranges.first?.rangeValue,
+           selection.location >= mark.location, NSMaxRange(selection) <= NSMaxRange(mark) {
+            // AppKit may have committed the displayed syllable on key loss. Mark
+            // the identical UTF-16 span in place, never append or replace a draft.
+            setMarkedText((string as NSString).substring(with: mark),
+                          selectedRange: NSRange(location: selection.location - mark.location, length: selection.length),
+                          replacementRange: mark)
+        }
+        if !hasMarkedText(), selectedRanges != saved.ranges { selectedRanges = saved.ranges }
+        enclosingScrollView?.contentView.scroll(to: saved.origin)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        model?.marked = true
+        model?.onDraft(self.string)
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        model?.marked = hasMarkedText()
+        model?.draft = self.string
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        model?.marked = hasMarkedText()
+        model?.onDraft(string)
+    }
 
     func clearDraft() {
+        guard model?.job == nil else { return }
         if hasMarkedText() {
             unmarkText()
             inputContext?.discardMarkedText()
@@ -610,7 +770,7 @@ final class InputView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        let isReturn = DraftAction.isReturn(event.keyCode)
         let isArrow = event.keyCode == 125 || event.keyCode == 126
         if isArrow, event.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]), model?.move(event.keyCode == 125 ? 1 : -1) == true { return }
         if isArrow, event.modifierFlags.isDisjoint(with: [.shift, .command, .option, .control]), !hasMarkedText(),
@@ -621,23 +781,28 @@ final class InputView: NSTextView {
             scrollRangeToVisible(selectedRange())
             return
         }
-        // The last Korean letter of a command is still open here, and a picked row needs no second Enter.
-        let command = model.flatMap { model in model.picked.map { model.rows[$0].name } }
-        if isReturn, !event.modifierFlags.contains(.shift), let command {
-            model?.choose(command)
-            return
-        }
-        if isReturn && hasMarkedText() {
-            unmarkText()
-            inputContext?.discardMarkedText()
-            didChangeText()
-            if command == nil { return }
-        }
-        if isReturn && !event.modifierFlags.contains(.shift) {
-            let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return }
-            clearDraft()
-            model?.onSend(text)
+        if isReturn, let model {
+            switch DraftAction.enter(job: model.job, marked: hasMarkedText(), shift: event.modifierFlags.contains(.shift),
+                                     picked: model.picked != nil, repeating: event.isARepeat) {
+            case .keep: return
+            case .commitMarked:
+                if TaskUI.askLocked, model.job == nil, !event.modifierFlags.contains(.shift) {
+                    _ = model.permitsSend(string.trimmingCharacters(in: .whitespacesAndNewlines))
+                    return
+                }
+                unmarkText()
+                inputContext?.discardMarkedText()
+                didChangeText()
+            case .newline: super.keyDown(with: event)
+            case .choose:
+                guard let row = model.picked, model.rows.indices.contains(row) else { return }
+                model.choose(model.rows[row].name)
+            case .submit:
+                let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty, !model.marked, model.permitsSend(text) else { return }
+                clearDraft()
+                model.onSend(text)
+            }
         } else if event.keyCode == 53 && (!hasMarkedText() || model?.rows.isEmpty == false) {
             guard !event.isARepeat else { return }
             model?.onEscape()

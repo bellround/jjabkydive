@@ -8,6 +8,22 @@ final class Marks {
     private var monitor: Any?
     var isShowing: Bool { !windows.isEmpty }
 
+    func highlight(_ frame: CGRect) {
+        guard !frame.isEmpty, !frame.isInfinite, let main = NSScreen.screens.first else { return }
+        let rect = NSRect(x: frame.minX, y: main.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
+        let panel = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.collectionBehavior = [.fullScreenAuxiliary, .canJoinAllSpaces]
+        panel.ignoresMouseEvents = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 9).strokeBorder(Color(red: 1, green: 0.42, blue: 0.2), lineWidth: 3))
+        panel.setFrame(rect, display: true)
+        panel.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { panel.orderOut(nil) }
+    }
+
     /// `frame` counts from the top left of the main screen, like accessibility and screenshots do.
     func add(_ frame: CGRect, label: String) {
         guard windows.count < 4, let main = NSScreen.screens.first else { return }

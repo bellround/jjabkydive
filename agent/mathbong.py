@@ -81,7 +81,8 @@ def _size(messages):
 
 
 class MathbongClient:
-    def __init__(self, system_prompt, tools):
+    def __init__(self, system_prompt, tools, observation_epoch=lambda: 0):
+        self.observation_epoch = observation_epoch
         self.system = {"role": "system", "content": system_prompt.replace(
             "start with WebSearch. It needs no browser. If the results do not contain the answer itself, "
             "do not stop there: go and look yourself.",
@@ -182,6 +183,7 @@ class MathbongClient:
         turn = [prompt]
         output = 0
         for _ in range(MAX_ROUNDS):
+            batch_epoch = self.observation_epoch()
             size = _size(turn)
             if size > MAX_HISTORY:
                 raise _Failure("Mathbong 요청이 너무 커서 멈췄어.")
@@ -238,6 +240,8 @@ class MathbongClient:
                 raise ValueError
             message["tool_calls"] = ordered
             pictures = []
+            end_batch = False
+            first_reply = len(turn)
             for index, call in enumerate(ordered, 1):
                 if self.stopped:
                     return
@@ -245,7 +249,20 @@ class MathbongClient:
                 yield {"type": "ping"}
                 if self.stopped:
                     return
-                result = await self._tool(call["function"])
+                if end_batch or batch_epoch != self.observation_epoch():
+                    result = {'is_error': True, 'content': [{'type': 'text', 'text': 'Not run. Review the fresh observation before choosing a new action.'}]}
+                else:
+                    result = await self._tool(call["function"])
+                    # Calls precomputed alongside a resume look cannot use its result.
+                    end_batch = result.get('end_batch', False)
+                if batch_epoch != self.observation_epoch():
+                    # A pause also invalidates earlier results buffered in the
+                    # same batch that have not yet been sent to the model.
+                    end_batch = True
+                    pictures.clear()
+                    for reply in turn[first_reply:]:
+                        reply['content'] = 'Tool error: Observation expired on pause. Call look again.'
+                    result = {'is_error': True, 'content': [{'type': 'text', 'text': 'Observation expired on pause. Call look again; never replay input.'}]}
                 parts = []
                 for block in result["content"]:
                     if block["type"] == "text":

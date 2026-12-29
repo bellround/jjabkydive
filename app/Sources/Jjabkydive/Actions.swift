@@ -2,32 +2,127 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+struct ComposerIdentity<Element: Equatable>: Equatable {
+    let window, field: Element
+    let pid: pid_t
+    let task, revision, scope: Int
+    let role: String
+}
+
+/// Lives on the action queue only. Swift String equality normalizes Unicode;
+/// approval here is for the exact code units, including whitespace.
+struct DraftBinding<Element: Equatable> {
+    let token = UUID().uuidString
+    let identity: ComposerIdentity<Element>
+    private let body: String
+    private var spent = false
+
+    init?(before: ComposerIdentity<Element>, after: ComposerIdentity<Element>, requested: String, actual: String?) {
+        guard before == after, !requested.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let actual, actual.utf8.elementsEqual(requested.utf8) else { return nil }
+        identity = before
+        body = requested
+    }
+
+    // A same-window AX button can belong to another composer. Only keyboard
+    // submissions may take the proof, and even a rejected attempt burns it.
+    static func takeForSubmission(_ pending: inout Self?, tool: String) -> Self? {
+        defer { pending = nil }
+        guard tool == "press_key" || tool == "press_keys" else { return nil }
+        return pending
+    }
+
+    mutating func consume(_ candidate: String?, at current: ComposerIdentity<Element>, actual: String?) -> Bool {
+        defer { spent = true }
+        guard !spent, token == candidate, current == identity, let actual else { return false }
+        return body.utf8.elementsEqual(actual.utf8)
+    }
+}
+
 /// What the event tap (main thread) and the action queue both need to know.
 final class Safety {
     private let lock = NSLock()
+    private var paused = false, draft = false, externalDraft = false
+    private var revision = 0
+    private var targetEpoch = 0
     private var _task = 0, _running = false, _needsLook = false, _lastInput = Date.distantPast, _target: pid_t?, _menuOpen = false
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
     /// Before the first reading for a new task. Stepping in after this counts, even before `begin`.
-    func prepare() { locked { _needsLook = false } }
+    func prepare() { locked { _needsLook = false; paused = false; draft = false; externalDraft = false; revision += 1 } }
     func begin(_ task: Int) { locked { _task = task; _running = true } }
-    func block() { locked { _running = false } }
+    func block() { locked { _running = false; revision += 1 } }
     func allows(_ task: Int) -> Bool { locked { _running && _task == task } }
+    func permission(_ task: Int) -> Int? {
+        locked { _running && _task == task && !paused && !draft && !externalDraft && !_menuOpen ? revision : nil }
+    }
+
+    @discardableResult func setPaused(_ value: Bool, task: Int) -> Bool {
+        locked {
+            guard _running, _task == task, value || !draft else { return false }
+            if value != paused || externalDraft { revision += 1; _needsLook = true }
+            paused = value
+            if !value { externalDraft = false }
+            return true
+        }
+    }
+
+    @discardableResult func setDraft(_ value: Bool, task: Int) -> Bool {
+        locked {
+            guard _running, _task == task else { return false }
+            draft = value
+            if value { paused = true; _needsLook = true; revision += 1 }
+            return true
+        }
+    }
+
+    /// From the event tap for real typing outside the bar. Never retain the text.
+    @discardableResult func typedExternally(task: Int) -> Bool {
+        locked {
+            guard _running, _task == task else { return false }
+            externalDraft = true; paused = true; _needsLook = true; revision += 1
+            return true
+        }
+    }
+    func isPaused(_ task: Int) -> Bool { locked { _running && _task == task && paused } }
+    var hasDraft: Bool { locked { draft || externalDraft || paused } }
     /// The user clicked, typed or scrolled somewhere: whatever Claude saw may be gone.
-    func intervened() { locked { _needsLook = true; _lastInput = Date() } }
+    func intervened() { locked { _needsLook = true; _lastInput = Date(); revision += 1 } }
     func inputSeen() { locked { _lastInput = Date() } }
     func looked() { locked { _needsLook = false } }
+    func looked(_ task: Int, revision observed: Int) -> Bool {
+        locked {
+            guard _running, _task == task, revision == observed, !paused, !draft, !externalDraft, !_menuOpen else { return false }
+            _needsLook = false
+            return true
+        }
+    }
     var needsLook: Bool { locked { _needsLook } }
     var quiet: Bool { locked { Date().timeIntervalSince(_lastInput) > 0.7 } }
     /// Our own menu holds the approval setting, so no key or click of Claude may land in it.
     var menuOpen: Bool { get { locked { _menuOpen } } set { locked { _menuOpen = newValue } } }
     /// The app Claude works in. What the user does in other apps does not matter.
-    var target: pid_t? { get { locked { _target } } set { locked { _target = newValue } } }
+    var target: pid_t? {
+        get { locked { _target } }
+        set { locked { if _target != newValue { revision += 1; targetEpoch += 1 }; _target = newValue } }
+    }
+    var keyboardTargetEpoch: Int { locked { targetEpoch } }
+    /// Serialize key publication with stop, pause, draft and retarget changes.
+    /// The effect must not call back into Safety or make AX requests.
+    func publishKey(task: Int, revision: Int, epoch: Int, pid: pid_t, _ effect: () -> Void) -> Bool {
+        locked {
+            guard _running, _task == task, self.revision == revision, targetEpoch == epoch, _target == pid,
+                  !paused, !draft, !externalDraft, !_menuOpen, !_needsLook else { return false }
+            effect()
+            return true
+        }
+    }
     /// For a running task. False when it was stopped meanwhile: a newer task may already have its own target.
     func retarget(_ pid: pid_t, _ task: Int) -> Bool {
         locked {
-            guard _running, _task == task else { return false }
+            guard _running, _task == task, !paused, !draft, !externalDraft else { return false }
+            if _target != pid { targetEpoch += 1 }
             _target = pid
             return true
         }
@@ -47,6 +142,31 @@ final class Actions {
     private var describedAway = false  // whether the approval check knew that newlines would be typed as keys
     private var focusChanges = 0  // tells two elements with the same name apart
     private var player: Player?
+    private var gameWindow: GameWindow?
+    private var scopeTask: Int?
+    private var verifiedDraft: DraftBinding<AXUIElement>?
+    private let revisionLock = NSLock()
+    private var currentRevision: Int?
+    private var operationRevision: Int? {
+        get { revisionLock.lock(); defer { revisionLock.unlock() }; return currentRevision }
+        set { revisionLock.lock(); currentRevision = newValue; revisionLock.unlock() }
+    }
+
+    /// On Actions.queue after assigning screen.target and before reading ANY context.
+    func beginTask(_ task: Int, focusOnly: Bool, game: Bool) throws {
+        verifiedDraft = nil
+        player?.stop()
+        player = nil
+        scopeTask = task
+        gameWindow = nil
+        seenFocus = nil
+        clicked = nil
+        describedAway = false
+        focusChanges = 0
+        try screen.beginScope(focusOnly: focusOnly)
+        if game && !focusOnly, let target = screen.target, let bundle = target.bundleIdentifier?.lowercased(),
+           !Self.terminals.contains(where: { bundle.hasPrefix($0) }) { gameWindow = try? GameWindow(target) }
+    }
     private var visit: (from: NSRunningApplication, task: Int)?  // where the user was before we came to the front; main thread only
     // Set by the app; called on the main thread.
     var releaseFocus: () -> Void = {}
@@ -56,21 +176,95 @@ final class Actions {
     var chatHasDraft: () -> Bool = { false }
     var tapWorks: () -> Bool = { false }
     var mark: (CGRect, String) -> Void = { _, _ in }
+    var keyClock = KeyTiming.Clock.live  // Actions.queue; standalone tests supply a virtual clock
+    var keyScheduler = TimedKeyOwnership.Scheduler.live
 
     // ponytail: IDEs count as terminals everywhere, since their editor and built-in terminal can't be told apart reliably
     private static let terminals = ["com.googlecode.iterm2", "com.apple.terminal", "com.mitchellh.ghostty", "dev.warp", "net.kovidgoyal.kitty",
                                     "org.alacritty", "com.github.wez.wezterm", "com.microsoft.vscode", "com.jetbrains", "com.google.android.studio",
                                     "com.todesktop", "com.exafunction.windsurf", "dev.zed", "com.vscodium", "com.apple.dt.xcode"]
 
-    func run(_ tool: String, _ args: [String: Any], task: Int) -> [String: Any] {
+    func run(_ tool: String, _ args: [String: Any], task: Int, expectedRevision: Int? = nil,
+             submission: SubmissionDispatch? = nil, now: @escaping () -> Int64 = SubmissionDeadline.now) -> [String: Any] {
+        if args["_draftToken"] != nil || args["_submitBeforeMs"] != nil {
+            let denied: [String: Any] = ["ok": false, "text": "Submission not dispatched. Do not retry.", "submissionDispatch": "not_dispatched"]
+            guard let submission, let token = args["_draftToken"] as? String, !token.isEmpty,
+                  let deadline = SubmissionDeadline(args["_submitBeforeMs"]),
+                  let revision = safety.permission(task), expectedRevision == nil || expectedRevision == revision,
+                  scopeTask == nil || scopeTask == task else {
+                submission?.rejectUnclaimed()
+                return denied
+            }
+            guard let plan = KeyPlan.bound(tool, args) else {
+                verifiedDraft = nil
+                submission.rejectUnclaimed()
+                return denied
+            }
+            guard submission.claim(before: deadline, now: now) else { return denied }
+            var result = runChecked(tool, args, task: task, expectedRevision: revision) { binding in
+                try self.submitDraft(plan, args, task, &binding, deadline: deadline, submission: submission, now: now)
+            }
+            result["submissionDispatch"] = "claimed"
+            return result
+        }
+        return runChecked(tool, args, task: task, expectedRevision: expectedRevision, submit: nil)
+    }
+
+    private func runChecked(_ tool: String, _ args: [String: Any], task: Int, expectedRevision: Int?,
+                            submit: ((inout DraftBinding<AXUIElement>) throws -> [String: Any])?) -> [String: Any] {
         do {
-            guard safety.allows(task) else { throw Failure("The user stopped this task.") }
+            if submit == nil, tool == "look", args["_checkSnapshot"] != nil {
+                guard args.count == 1, let id = args["_checkSnapshot"] as? String,
+                      let revision = safety.permission(task), expectedRevision == nil || expectedRevision == revision else { throw Versions<Node>.stale }
+                try check(task)
+                guard validateSnapshot(id, task: task, revision: revision) else { throw Versions<Node>.stale }
+                return ["ok": true]
+            }
+            if !["look", "describe", "resolve_app"].contains(tool) || args["_draftToken"] != nil || args["_bindDraft"] != nil {
+                screen.snapshots.expire()
+            }
+            let submission = args["_draftToken"] != nil
+            let binding = submission ? DraftBinding.takeForSubmission(&verifiedDraft, tool: tool) : nil
+            if submission && binding == nil { throw Self.draftFailure }
+            guard scopeTask == nil || scopeTask == task else { throw Failure("Wrong task.") }
+            if !["look", "describe", "show", "scroll", "screenshot", "colors", "resolve_app"].contains(tool) {
+                verifiedDraft = nil
+            }
+            guard let revision = safety.permission(task), expectedRevision == nil || expectedRevision == revision else {
+                throw Failure("Task stopped or paused. Wait for the user.")
+            }
+            operationRevision = revision
+            defer { operationRevision = nil }
+            try check(task)
+            if submission {
+                guard args["_bindDraft"] == nil, var binding, let submit else { throw Self.draftFailure }
+                return try submit(&binding)
+            }
+            if let bind = args["_bindDraft"] {
+                guard tool == "type_text", CFGetTypeID(bind as CFTypeRef) == CFBooleanGetTypeID(), bind as? Bool == true else { throw Self.draftFailure }
+                return try bindDraft(args, task, revision)
+            }
+            if tool == "describe", args["tool"] as? String == "press_keys" {
+                let plan = try KeyPlan("press_keys", args)
+                if plan.steps.isEmpty { return ["ok": true, "info": Self.waitDescription()] }
+            }
+            if screen.focusOnly { return try scoped(tool, args, task) }
+            let keyPlan = try ["press_key", "press_keys"].contains(tool) ? KeyPlan(tool, args) : nil
+            if let keyPlan, keyPlan.steps.isEmpty { return try waitOnly(keyPlan, task, revision) }
+            if tool == "game_input" {
+                guard scopeTask == task, let gameWindow else { throw Failure("Game mode requires the original foreground game window.") }
+                let input = try GameInput(args)
+                player?.stop(); player = nil
+                guard DispatchQueue.main.sync(execute: tapWorks) else { throw Failure("Esc-to-stop is unavailable.") }
+                defer { screen.invalidate() }
+                try gameInput(input, window: gameWindow, task: task)
+                return ["ok": true, "text": "Done."]
+            }
             switch tool {
             case "look":
                 // In the middle of several steps: a user who stepped in must not go unnoticed.
                 if args["keep"] as? Bool == true, safety.needsLook { throw Failure("The user stepped in. Call look first.") }
-                forgetAfterIntervention()
-                return ["ok": true, "screen": try screen.look()]
+                return try observationResult(observe(task: task, revision: revision))
             case "screenshot":
                 forgetAfterIntervention()
                 var part: (Int, CGRect)?
@@ -91,13 +285,193 @@ final class Actions {
             case "resolve_app":
                 return ["ok": true, "info": ["app": try Self.find(args["app"] as? String ?? "").info]]
             default:
-                return try act(tool, args, task: task).merging(["ok": true]) { $1 }
+                return try act(tool, args, task: task, keyPlan: keyPlan).merging(["ok": true]) { $1 }
             }
         } catch let failure as Failure {
             return ["ok": false, "text": failure.text]
         } catch {
             return ["ok": false, "text": error.localizedDescription]
         }
+    }
+
+    /// Also used at IPC delivery. No side effects on the observation/action gate.
+    func validateSnapshot(_ id: String, task: Int, revision: Int) -> Bool {
+        guard safety.permission(task) == revision, !safety.needsLook else { return false }
+        return screen.snapshots.check(id, task: task, revision: revision) { identity in
+            safety.target == identity.pid && Screen.matches(identity)
+                && safety.target == identity.pid && safety.permission(task) == revision && !safety.needsLook
+        }
+    }
+
+    func observe(task: Int, revision: Int) throws -> ScreenRead {
+        guard safety.permission(task) == revision else { throw Versions<Node>.stale }
+        if safety.needsLook { screen.forget() }
+        let reading = try screen.read(task: task, revision: revision)
+        guard safety.looked(task, revision: revision) else {
+            screen.forget()
+            throw Versions<Node>.stale
+        }
+        return reading
+    }
+
+    private func observationResult(_ reading: ScreenRead) -> [String: Any] {
+        var result: [String: Any] = ["ok": true, "screen": reading.text]
+        result["capture"] = reading.capture?.ipc
+        return result
+    }
+
+    private static let draftFailure = Failure("Draft verification failed or submission is uncertain. Do not retry.")
+
+    private func composer(_ task: Int) throws -> ComposerIdentity<AXUIElement> {
+        guard let revision = operationRevision, !safety.needsLook, !IsSecureEventInputEnabled(),
+              let target = screen.target, !target.isTerminated, safety.target == target.processIdentifier else { throw Self.draftFailure }
+        let pid = target.processIdentifier, app = AXUIElement.app(pid)
+        guard let window = app.child(kAXFocusedWindowAttribute), window.pid == pid,
+              let field = app.child(kAXFocusedUIElementAttribute), field.pid == pid,
+              field.child(kAXWindowAttribute) == window, !field.isSecure,
+              field.get(kAXEnabledAttribute) == true else { throw Self.draftFailure }
+        let role = field.role
+        guard ["AXTextArea", "AXTextField"].contains(role) else { throw Self.draftFailure }
+        if screen.focusOnly { guard try screen.requirePin() == field else { throw Screen.restricted } }
+        guard screen.focused() == field, app.child(kAXFocusedWindowAttribute) == window else { throw Self.draftFailure }
+        try requireFront()
+        try check(task)
+        return ComposerIdentity(window: window, field: field, pid: pid, task: task, revision: revision,
+                                scope: screen.scopeGeneration, role: role)
+    }
+
+    private func draftReady(_ task: Int) throws {
+        guard player == nil, !safety.needsLook, !IsSecureEventInputEnabled(),
+              DispatchQueue.main.sync(execute: tapWorks) else { throw Self.draftFailure }
+        try requireFront()
+        try check(task)
+    }
+
+    private func bindDraft(_ args: [String: Any], _ task: Int, _ revision: Int) throws -> [String: Any] {
+        guard let text = args["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              args["element"] == nil, args["x"] == nil, args["y"] == nil, args["then"] as? String != "screenshot" else { throw Self.draftFailure }
+        try draftReady(task)
+        let before = try composer(task)
+        if !screen.focusOnly { try requireFocus(secureAllowed: false) }
+        guard let existing: String = before.field.get(kAXValueAttribute), existing.isEmpty,
+              try composer(task) == before else { throw Self.draftFailure }
+        try check(task)
+        defer { screen.invalidate() }
+        // One targeted insertion only. A timeout or a delayed value is never
+        // followed by a fallback paste, character sequence or a second write.
+        guard AXUIElementSetAttributeValue(before.field, kAXSelectedTextAttribute as CFString, text as CFString) == .success else {
+            throw Self.draftFailure
+        }
+        for attempt in 0..<8 {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.025) }
+            let after = try composer(task)
+            guard after == before, let value: String = after.field.get(kAXValueAttribute) else { throw Self.draftFailure }
+            if value.isEmpty { continue }
+            guard try composer(task) == before,
+                  let binding = DraftBinding(before: before, after: after, requested: text, actual: after.field.get(kAXValueAttribute)),
+                  screen.focused() == before.field, safety.permission(task) == revision else { throw Self.draftFailure }
+            verifiedDraft = binding
+            return ["ok": true, "text": "Done.", "draftToken": binding.token]
+        }
+        throw Self.draftFailure
+    }
+
+    private func submitDraft(_ plan: KeyPlan, _ args: [String: Any], _ task: Int,
+                             _ binding: inout DraftBinding<AXUIElement>, deadline: SubmissionDeadline,
+                             submission: SubmissionDispatch, now: @escaping () -> Int64) throws -> [String: Any] {
+        guard let token = args["_draftToken"] as? String, token == binding.token,
+              args["x"] == nil, args["y"] == nil, args["then"] as? String != "screenshot" else { throw Self.draftFailure }
+        try draftReady(task)
+        let expected = binding.identity
+        guard try composer(task) == expected else { throw Self.draftFailure }
+        guard !screen.focusOnly, args["element"] == nil,
+              let step = plan.steps.first,
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(step.code), keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(step.code), keyDown: false) else { throw Self.draftFailure }
+        for event in [down, up] {
+            event.flags = step.flags
+            event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+        }
+        // The queue has already detached the token, even on failure. Bracket
+        // the value read with focus checks after preparing the key events.
+        let current = try composer(task)
+        guard current == expected else { throw Self.draftFailure }
+        let value: String? = current.field.get(kAXValueAttribute)
+        guard binding.consume(token, at: current, actual: value), screen.focused() == expected.field,
+              AXUIElement.app(expected.pid).child(kAXFocusedWindowAttribute) == expected.window,
+              Self.frontmost() == expected.pid, !IsSecureEventInputEnabled(), !safety.needsLook,
+              safety.permission(task) == expected.revision else { throw Self.draftFailure }
+        defer { screen.invalidate() }
+        guard !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Return)),
+              CGEventSource.flagsState(.combinedSessionState).isDisjoint(with: [.maskCommand, .maskControl, .maskAlternate, .maskShift]),
+              safety.permission(task) == expected.revision, !safety.needsLook,
+              submission.perform(before: deadline, now: now, {
+                  down.postToPid(expected.pid)
+                  up.postToPid(expected.pid)
+              }) else { throw Self.draftFailure }
+        return ["ok": true, "text": "Submission attempted. Check the result."]
+    }
+
+    /// Scoped actions use direct AX operations only. No fallback to global keyboard,
+    /// pointer, clipboard, menus, navigation or background window activation.
+    private func scoped(_ tool: String, _ args: [String: Any], _ task: Int) throws -> [String: Any] {
+        guard let path = screen.targetPath else { throw Screen.restricted }
+        if tool == "look" {
+            if args["keep"] as? Bool == true && safety.needsLook { throw Versions<Node>.stale }
+            guard let revision = operationRevision else { throw Versions<Node>.stale }
+            var result = try observationResult(observe(task: task, revision: revision))
+            try check(task)
+            result["targetPath"] = path
+            return result
+        }
+        let root = try screen.requirePin()
+        let action = tool == "describe" ? args["tool"] as? String : tool
+        guard ["click", "type_text", "show"].contains(action ?? ""), args["x"] == nil, args["y"] == nil,
+              args["then"] as? String != "screenshot", !safety.needsLook else { throw Screen.restricted }
+        var info: [String: Any] = ["app": ["name": path, "bundle": ""], "terminal": true, "targetPath": path, "away": false]
+        let element: AXUIElement
+        if action == "type_text" {
+            guard args["element"] == nil, Screen.editable.contains(root.role), screen.focused() == root else { throw Screen.restricted }
+            element = root
+            info["focus"] = 1
+            info["on_clicked"] = clicked == root
+        } else {
+            guard let id = args["element"] as? String else { throw Screen.restricted }
+            let node = try screen.versions.element(id)
+            try screen.requirePin(node.element)
+            guard node.element.role == node.role else { throw Screen.restricted }
+            element = node.element
+            info["element"] = ["role": node.role, "label": node.label]
+            if tool != "describe" { try screen.confirm(id) }
+        }
+        if tool == "describe" { return ["ok": true, "info": info, "targetPath": path] }
+        guard DispatchQueue.main.sync(execute: tapWorks), safety.quiet, !IsSecureEventInputEnabled() else { throw Screen.restricted }
+        try requireFront()
+        try screen.requirePin(element)
+        try check(task)
+        guard !safety.needsLook else { throw Screen.restricted }
+        switch action {
+        case "show":
+            guard let frame = element.frame, screen.targetFrame?.contains(frame) == true else { throw Screen.restricted }
+            DispatchQueue.main.sync { mark(frame, args["label"] as? String ?? "") }
+        case "click":
+            guard try Self.clickButton(args) == .left, args["double"] as? Bool != true else { throw Screen.restricted }
+            defer { screen.invalidate() }
+            let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+            guard result == .success || result == .cannotComplete else { throw Screen.restricted }
+            clicked = element
+        case "type_text":
+            guard let text = args["text"] as? String, screen.focused() == root else { throw Screen.restricted }
+            try check(task)
+            defer { screen.invalidate() }
+            guard AXUIElementSetAttributeValue(root, kAXSelectedTextAttribute as CFString, text as CFString) == .success else { throw Screen.restricted }
+        default: throw Screen.restricted
+        }
+        var result: [String: Any] = ["ok": true, "text": "Done.", "targetPath": path]
+        if args["then"] as? String != "nothing", safety.permission(task) == operationRevision, !safety.needsLook {
+            result["screen"] = try? screen.look()
+        }
+        return result
     }
 
     /// What was read before the user stepped in must not become usable again.
@@ -131,6 +505,10 @@ final class Actions {
 
     // MARK: Describing, so the approval question uses real names
 
+    private static func waitDescription() -> [String: Any] {
+        ["app": ["name": "Wait", "bundle": ""], "terminal": false, "away": false]
+    }
+
     private func describe(_ args: [String: Any]) throws -> [String: Any] {
         let tool = args["tool"] as? String
         if tool == "open_app" { return ["app": try Self.find(args["app"] as? String ?? "").info] }
@@ -138,6 +516,7 @@ final class Actions {
         let bundle = target.bundleIdentifier ?? ""
         var info: [String: Any] = ["app": ["name": target.localizedName ?? bundle, "bundle": bundle],
                                    "terminal": Self.terminals.contains { bundle.lowercased().hasPrefix($0) }]
+        if let title = try? screen.window().label { info["window"] = Screen.short(title, 200) }
         if tool == "click", let id = args["element"] as? String {
             let node = try screen.versions.element(id)
             info["element"] = ["role": node.role, "label": node.label]
@@ -176,7 +555,8 @@ final class Actions {
 
     // MARK: Acting
 
-    private func act(_ tool: String, _ args: [String: Any], task: Int) throws -> [String: Any] {
+    private func act(_ tool: String, _ args: [String: Any], task: Int, keyPlan: KeyPlan?) throws -> [String: Any] {
+        if let keyPlan, keyPlan.timed { return try timedKeys(keyPlan, args, task) }
         // 1. Stopped, paused, or looking at an old screen?
         guard DispatchQueue.main.sync(execute: tapWorks) else {
             throw Failure("Esc-to-stop is not available, so acting is off. Tell the user to turn on Accessibility for \(Main.appName).")
@@ -198,7 +578,7 @@ final class Actions {
         let away = isAway
         if !away, !turnsAway {
             // 2. The chat window must not catch what is meant for the app.
-            freeKeyboard()
+            try freeKeyboard(task)
 
             // 3. Right app in front?
             let alive = screen.target.map { !$0.isTerminated } ?? false
@@ -215,7 +595,7 @@ final class Actions {
                 guard failure.text == Self.needsFront.text, args["visit"] as? Bool == true, args["element"] != nil,
                       let bundle = screen.target?.bundleIdentifier else { throw failure }
                 note = try open(bundle, front: true, task) + " It is in front for a short visit, and this is done."
-                freeKeyboard()
+                try freeKeyboard(task)
                 guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
                 try requireFront()
                 try click(args, false, task)
@@ -225,11 +605,10 @@ final class Actions {
             try requireFocus(secureAllowed: false, away)
             let text = args["text"] as? String ?? ""
             try away ? typeAway(text, task) : paste(text, task)
-        case "press_key": try pressKeys([args["key"] as? String ?? ""], away, task)
-        case "press_keys":
-            let times = { (name: String) in (args[name] as? [Int] ?? []).map { Double($0) / 1000 } }
-            try pressKeys(args["keys"] as? [String] ?? [], away, task, holds: times("holds"), waits: times("waits"))
-        case "scroll": try away ? scrollAway(args, task) : scroll(args, task)
+        case "press_key", "press_keys":
+            guard let keyPlan else { throw Failure("Invalid key plan.") }
+            try pressKeys(keyPlan, away, task)
+        case "scroll": try scroll(args, away, task)
         case "open_app":
             note = try open(args["app"] as? String ?? "", front: !turnsAway, task)
             if turnsAway { forgetAfterIntervention() }
@@ -270,24 +649,131 @@ final class Actions {
         return now
     }
 
-    /// Many keys in one go. Every one is checked, since earlier ones may have moved the focus or the user may step in.
-    /// `holds` and `waits` are seconds per key: how long it stays down, and how long nothing happens after it.
-    private func pressKeys(_ combos: [String], _ away: Bool, _ task: Int, holds: [Double] = [], waits: [Double] = []) throws {
-        guard !combos.isEmpty else { throw Failure("No keys given.") }
-        if away {
-            guard holds.isEmpty else { throw Self.needsFront }
-            return try pressAway(combos, task)
+    private func waitOnly(_ plan: KeyPlan, _ task: Int, _ revision: Int) throws -> [String: Any] {
+        let epoch = safety.keyboardTargetEpoch
+        var timing = KeyTiming(plan, clock: keyClock)
+        try timing.wait(plan.leading) { try checkKeyTiming(task, revision, epoch) }
+        return ["ok": true, "text": "Done."]  // no focus, input, or observation side effects
+    }
+
+    private func checkKeyTiming(_ task: Int, _ revision: Int, _ epoch: Int) throws {
+        try check(task)
+        guard safety.permission(task) == revision, safety.keyboardTargetEpoch == epoch, !safety.needsLook else {
+            throw Versions<Node>.stale
         }
-        let codes = try combos.map(Self.keyCode)
-        try typingLatin(codes) { try press(codes, task, holds, waits) }
+    }
+
+    private func timedKeys(_ plan: KeyPlan, _ args: [String: Any], _ task: Int) throws -> [String: Any] {
+        guard let revision = operationRevision else { throw Versions<Node>.stale }
+        let epoch = safety.keyboardTargetEpoch
+        var timing = KeyTiming(plan, clock: keyClock)
+        guard !isAway else { throw Self.needsFront }
+        try requireFront()
+        let target = try screen.requireTarget(), pid = target.processIdentifier, scope = screen.scopeGeneration
+        let app = AXUIElement.app(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        defer { AXUIElementSetMessagingTimeout(app, 2) }
+        func frontSafe() -> Bool {
+            safety.target == pid && safety.quiet && !IsSecureEventInputEnabled()
+        }
+        func nativeFocus() throws -> (window: AXUIElement, focus: AXUIElement) {
+            guard !target.isTerminated, screen.target == target, screen.scopeGeneration == scope, frontSafe(),
+                  let window = app.child(kAXFocusedWindowAttribute), window.pid == pid,
+                  let focus = app.child(kAXFocusedUIElementAttribute), focus.child(kAXWindowAttribute) == window,
+                  try Self.keyboardSubrole(focus) != kAXSecureTextFieldSubrole else { throw Versions<Node>.stale }
+            return (window, focus)
+        }
+        let original = try nativeFocus()
+        func checkOriginal() throws {
+            try checkKeyTiming(task, revision, epoch)
+            guard DispatchQueue.main.sync(execute: tapWorks) else { throw Failure("Esc-to-stop is unavailable.") }
+            try requireFront()
+            let current = try nativeFocus()
+            guard current.window == original.window, current.focus == original.focus else { throw Versions<Node>.stale }
+            try requireFront()
+            try checkKeyTiming(task, revision, epoch)
+        }
+        try timing.checked {
+            try checkOriginal()
+            // Do not bypass the first-key approval/focus policy.
+            try requireFocus(secureAllowed: false)
+        }
+        if plan.leading > 0 { try timing.wait(plan.leading, check: checkOriginal) }
+        try timing.checked(checkOriginal)
+        player?.stop(); player = nil
+        let ownership = TimedKeyOwnership(scheduler: keyScheduler) { [safety] in
+            safety.permission(task) == revision && safety.keyboardTargetEpoch == epoch && !safety.needsLook && safety.target == pid
+        } admit: { [safety] effect in
+            safety.publishKey(task: task, revision: revision, epoch: epoch, pid: pid, effect)
+        }
+        var posted = 0
+        do {
+            defer { if posted > 0 { screen.invalidate() } }
+            try typingLatin(plan.steps.map { ($0.code, $0.flags) }, task) {
+                try timing.keys(plan, ownership: ownership, check: checkOriginal, prepare: { step, _ in
+                    if step.flags.contains(.maskCommand), [kVK_ANSI_V, kVK_ANSI_C, kVK_ANSI_X].contains(step.code) { returnClipboard() }
+                    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(step.code), keyDown: true),
+                          let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(step.code), keyDown: false) else { throw Failure("Key unavailable.") }
+                    down.flags = step.flags
+                    up.flags = step.flags
+                    down.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+                    up.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+                    screen.snapshots.expire()
+                    return ({ down.post(tap: .cghidEventTap); posted += 1 }, { up.post(tap: .cghidEventTap) })
+                }, beforeDown: { step in
+                    guard TimedKeyState.available(hidKey: CGEventSource.keyState(.hidSystemState, key: CGKeyCode(step.code)),
+                                                  combinedKey: CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(step.code)),
+                                                  hidFlags: CGEventSource.flagsState(.hidSystemState),
+                                                  combinedFlags: CGEventSource.flagsState(.combinedSessionState)),
+                          frontSafe() else { throw Failure("Key unavailable or held.") }
+                    try checkKeyTiming(task, revision, epoch)
+                })
+            }
+        } catch let failure as Failure {
+            throw Failure("Stopped after \(posted) keys. " + failure.text)
+        }
+        // Retain the normal result options, but only if the original target still matches.
+        let moved = ["text": "Posted \(posted) keys; the target changed or could not be rechecked. Call look before the next action."]
+        guard (try? timing.checked(checkOriginal)) != nil else { return moved }
+        switch args["then"] as? String {
+        case "nothing": return ["text": "Done."]
+        case "screenshot":
+            guard let shot = try? screen.screenshotAgain() else { return ["text": "Done. The picture could not be taken; call screenshot."] }
+            guard (try? timing.checked(checkOriginal)) != nil else { return moved }
+            return ["text": "Done.\n" + shot.text, "image": shot.jpeg]
+        default:
+            let seen = try? screen.look()
+            guard (try? timing.checked(checkOriginal)) != nil else { return moved }
+            guard let seen else { return ["text": "Done. The screen could not be read; call look."] }
+            return ["text": "Done.", "screen": seen]
+        }
+    }
+
+    private static func keyboardSubrole(_ element: AXUIElement) throws -> String {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &value) {
+        case .noValue, .attributeUnsupported: return ""
+        case .success:
+            if let subrole = value as? String { return subrole }
+            fallthrough
+        default: throw Versions<Node>.stale
+        }
+    }
+
+    /// Untimed sequences retain the existing safe foreground and background routes.
+    private func pressKeys(_ plan: KeyPlan, _ away: Bool, _ task: Int) throws {
+        if away { return try pressAway(plan.steps.map(\.combo), task) }
+        let codes = plan.steps.map { ($0.code, $0.flags) }
+        try typingLatin(codes, task) { try press(codes, task) }
     }
 
     /// With Korean input on, the key "a" would type "ㅁ". Switches to a Latin layout for plain letters, then back.
-    private func typingLatin(_ codes: [(Int, CGEventFlags)], _ body: () throws -> Void) throws {
+    private func typingLatin(_ codes: [(Int, CGEventFlags)], _ task: Int, _ body: () throws -> Void) throws {
         let special = [kVK_Tab, kVK_Return, kVK_Escape, kVK_Space, kVK_Delete, kVK_ForwardDelete, kVK_UpArrow, kVK_DownArrow,
                        kVK_LeftArrow, kVK_RightArrow, kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown]
         guard codes.contains(where: { !special.contains($0.0) && $0.1.isDisjoint(with: [.maskCommand, .maskControl]) }) else { return try body() }
-        let before: TISInputSource? = DispatchQueue.main.sync {
+        let before: TISInputSource? = try DispatchQueue.main.sync {
+            try check(task)
             guard let now = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
                   let latin = TISGetInputSourceProperty(now, kTISPropertyInputSourceIsASCIICapable),
                   !CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(latin).takeUnretainedValue()),
@@ -305,7 +791,7 @@ final class Actions {
     }
 
     /// The checks come right before each key, after any waiting is over.
-    private func press(_ codes: [(Int, CGEventFlags)], _ task: Int, _ holds: [Double], _ waits: [Double]) throws {
+    private func press(_ codes: [(Int, CGEventFlags)], _ task: Int) throws {
         for (index, (code, flags)) in codes.enumerated() {
             if index > 0 { Thread.sleep(forTimeInterval: 0.04) }
             let harmless = [kVK_Tab, kVK_Return, kVK_Escape].contains(code)
@@ -317,20 +803,62 @@ final class Actions {
                 // The first key goes where the approval check looked; later ones may follow the focus inside the app.
                 try index == 0 ? requireFocus(secureAllowed: harmless) : requireOwnFocus(secureAllowed: harmless)
             } catch let failure as Failure { throw Failure("Stopped after \(index) keys. " + failure.text) }
-            try key(code, flags, task, hold: holds.indices.contains(index) ? holds[index] : 0)
-            if waits.indices.contains(index) { try pause(waits[index], task) }
+            try key(code, flags, task)
         }
     }
 
-    /// Ends early when the user stops the task, steps in or goes to another app.
-    private func pause(_ seconds: Double, _ task: Int) throws {
-        let end = Date(timeIntervalSinceNow: seconds)
-        while end.timeIntervalSinceNow > 0 {
-            try check(task)
-            guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
-            try requireFront()
-            Thread.sleep(forTimeInterval: min(0.03, max(0, end.timeIntervalSinceNow)))
+    private func gameInput(_ input: GameInput, window: GameWindow, task: Int) throws {
+        guard let revision = operationRevision, screen.target?.processIdentifier == window.pid,
+              let origin = CGEvent(source: nil)?.location else { throw GameWindow.lost }
+        let (pairs, motion) = try input.events(from: origin)
+        var points: [CGPoint] = input.button == nil && motion == nil ? [] : [origin]
+        if let motion { points.append(motion.location) }
+        let safe = { [safety] in
+            safety.permission(task) == revision && !safety.needsLook && safety.quiet && safety.target == window.pid
         }
+        func validate() throws {
+            guard safe() else { throw GameWindow.lost }
+            try window.validate(points)
+            try requireFront()
+            try check(task)
+            guard safe(), DispatchQueue.main.sync(execute: tapWorks) else { throw GameWindow.lost }
+        }
+        try validate()
+        func preheld() -> Bool {
+            for state: CGEventSourceStateID in [.hidSystemState, .combinedSessionState] {
+                if !CGEventSource.flagsState(state).isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl, .maskShift])
+                    || GameInput.codes.values.contains(where: { CGEventSource.keyState(state, key: CGKeyCode($0)) })
+                    || [CGMouseButton.left, .right, .center].contains(where: { CGEventSource.buttonState(state, button: $0) }) { return true }
+            }
+            return false
+        }
+        guard !preheld(), safe() else { throw Failure("Release held controls before game input.") }
+        let hold = GameHold { [self] in send($0) }
+        defer { hold.finish() }
+        let deadline = DispatchTime.now() + .milliseconds(input.milliseconds)
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: deadline) { [weak hold] in hold?.finish() }
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+        timer.schedule(deadline: .now() + .milliseconds(5), repeating: .milliseconds(5), leeway: .nanoseconds(0))
+        timer.setEventHandler {
+            if !safe() || !window.stillFront(points) { hold.finish(interrupted: true) }
+        }
+        timer.resume()
+        defer { timer.cancel() }
+        for (down, up) in pairs {
+            guard safe() else { throw GameWindow.lost }
+            try hold.post(down, up: up)
+        }
+        if let motion {
+            guard safe() else { throw GameWindow.lost }
+            try hold.post(motion)
+        }
+        while DispatchTime.now() < deadline {
+            guard !hold.interrupted else { throw GameWindow.lost }
+            try validate()
+            Thread.sleep(forTimeInterval: 0.003)
+        }
+        hold.finish()
+        guard safe(), !hold.interrupted else { throw GameWindow.lost }
     }
 
     /// Starts new rules, or goes on with the ones it has, and tells after a while how it went.
@@ -360,8 +888,11 @@ final class Actions {
                                         tolerance: Int(thing["tolerance"] as? Double ?? 40), area: thing["area"] as? [Double], around: thing["around"] as? String)
                 }
                 let new = Player(Reflex(things: made, rules: rules, until: args["until"]))
+                guard let revision = safety.permission(task), revision == operationRevision else { throw GameWindow.lost }
+                var owned: [CGKeyCode: CGEvent] = [:]
                 var checked = Date.distantPast  // only used on the player's thread
                 let guarded = { [self] in
+                    guard safety.permission(task) == revision else { throw GameWindow.lost }
                     if Date().timeIntervalSince(checked) > 0.3 {  // asking the app takes a moment
                         guard try screen.window().frame == map.window else { throw Failure("The window has moved. Take a new screenshot.") }
                         checked = Date()
@@ -371,15 +902,29 @@ final class Actions {
                     try requireFront()
                     guard !IsSecureEventInputEnabled() else { throw Failure("A password is being entered.") }
                 }
-                try await new.start(filter, config, first: first, wrap: { [self] in try typingLatin(Array(codes.values), $0) }, act: { [self] in
+                try await new.start(filter, config, first: first, wrap: { [self] body in
+                    try guarded()
+                    try typingLatin(Array(codes.values), task) {
+                        // Reflex can schedule an up and a down in the same frame. If a guard
+                        // throws between them, clean up actual posts, not planned actions.
+                        defer { for up in owned.values { send(up) }; owned.removeAll() }
+                        try body()
+                    }
+                }, act: { [self] in
                     switch $0 {
                     case .down(let key):
                         // Before every key: the one before, a click or the page itself may have moved the focus.
                         // Many games do not report a focus; then the system's own sign that a password is being entered decides, as for other keys.
                         try requireOwnFocus(secureAllowed: false)
                         try guarded()
-                        try post(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: true), task)
-                    case .up(let key): send(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(codes[key]!.0), keyDown: false))
+                        let code = CGKeyCode(codes[key]!.0)
+                        guard owned[code] == nil, !CGEventSource.keyState(.hidSystemState, key: code),
+                              let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                              let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { throw GameWindow.lost }
+                        try post(down, task)
+                        owned[code] = up
+                    case .up(let key):
+                        if let up = owned.removeValue(forKey: CGKeyCode(codes[key]!.0)) { send(up) }
                     case .click(let x, let y):
                         checked = .distantPast
                         try guarded()
@@ -397,15 +942,23 @@ final class Actions {
         return answer
     }
 
-    private func freeKeyboard() {
-        guard DispatchQueue.main.sync(execute: chatIsKey) else { return }
-        DispatchQueue.main.sync(execute: releaseFocus)
+    private func freeKeyboard(_ task: Int) throws {
+        guard try DispatchQueue.main.sync(execute: { () throws -> Bool in
+            try check(task)
+            guard chatIsKey() else { return false }
+            releaseFocus()
+            return true
+        }) else { return }
         Thread.sleep(forTimeInterval: 0.05)
     }
 
     func check(_ task: Int) throws {
         guard safety.allows(task) else { throw Failure("The user stopped this task.") }
         guard !safety.menuOpen else { throw Failure("The user has the menu of \(Main.isMathbong ? Main.appName : "jjabkydive") open. Stop here and tell them what is left.") }
+        guard !(Thread.isMainThread ? chatHasDraft() : DispatchQueue.main.sync(execute: chatHasDraft)),
+              let revision = safety.permission(task), operationRevision == nil || revision == operationRevision else {
+            throw Failure("Paused. Wait for the user to resume, then look again.")
+        }
     }
 
     /// macOS sometimes asks again whether we may record the screen. That is not the user leaving the app.
@@ -429,7 +982,8 @@ final class Actions {
 
     /// Asked from the window server: NSWorkspace's own value only updates with the main run loop.
     static func frontmost() -> pid_t? {
-        DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        if Thread.isMainThread { return NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        return DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     }
 
     private func requireFocus(secureAllowed: Bool, _ away: Bool = false) throws {
@@ -529,6 +1083,7 @@ final class Actions {
         try check(task)
         guard !screen.targetIsWeb else { return false }
         let before: String? = field.get(kAXValueAttribute)
+        try check(task)
         guard before != nil, AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success else { return false }
         for _ in 0..<4 {
             if (field.get(kAXValueAttribute) as String?) != before { return true }
@@ -564,7 +1119,7 @@ final class Actions {
                 let target = try screen.requireTarget(), focus = focusNode(target)
                 if let focus, Screen.editable.contains(focus.role), ["cmd+a", "cmd+up", "cmd+down"].contains(combo) {
                     let length = (focus.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
-                    try select(CFRange(location: combo == "cmd+down" ? length : 0, length: combo == "cmd+a" ? length : 0), in: focus.element)
+                    try select(CFRange(location: combo == "cmd+down" ? length : 0, length: combo == "cmd+a" ? length : 0), in: focus.element, task: task)
                 } else {
                     // The slow part first, so that nothing can change between the last check and the press.
                     if [kVK_ANSI_V, kVK_ANSI_C, kVK_ANSI_X].contains(code) { returnClipboard() }
@@ -596,9 +1151,10 @@ final class Actions {
     }
 
     /// Checked afterwards: typing over a selection that did not happen would add text instead of replacing it.
-    private func select(_ range: CFRange, in field: AXUIElement) throws {
+    private func select(_ range: CFRange, in field: AXUIElement, task: Int) throws {
         var wanted = range
         guard let value = AXValueCreate(.cfRange, &wanted) else { throw Self.needsFront }
+        try check(task)
         AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value)
         for _ in 0..<10 {
             var now = CFRange()
@@ -612,9 +1168,9 @@ final class Actions {
     }
 
     /// ponytail: whole pages only; the wheel needs the pointer
-    private func scrollAway(_ args: [String: Any], _ task: Int) throws {
-        guard let direction = args["direction"] as? String, ["up", "down"].contains(direction) else { throw Self.needsFront }
-        let pages = max(1, min(5, Int((args["amount"] as? Double ?? 10) / 20)))
+    private func scrollAway(_ direction: String, _ amount: Int, _ task: Int) throws {
+        guard ["up", "down"].contains(direction) else { throw Self.needsFront }
+        let pages = max(1, amount / 20)
         for _ in 0..<pages {
             try requireFocusAway(secureAllowed: true)
             try postAway(direction == "up" ? kVK_PageUp : kVK_PageDown, [], nil, task)
@@ -624,7 +1180,28 @@ final class Actions {
 
     // MARK: Clicking, scrolling and typing in front
 
+    static func clickButton(_ args: [String: Any]) throws -> CGMouseButton {
+        switch (args["button"] ?? "left") as? String {
+        case "left": return .left
+        case "right":
+            guard args["double"] as? Bool != true else { throw Failure("Right clicks cannot be double clicks.") }
+            return .right
+        default: throw Failure("Use left or right for button.")
+        }
+    }
+
+    private func screenshotPoint(_ args: [String: Any], _ away: Bool) throws -> CGPoint {
+        guard args["element"] == nil, let version = args["version"] as? Int,
+              let x = args["x"] as? Double, let y = args["y"] as? Double else {
+            throw Failure("Give an element id, or version, x and y.")
+        }
+        guard !away else { throw Self.needsFront }
+        return try screen.point(version: version, x: x, y: y)
+    }
+
     private func click(_ args: [String: Any], _ away: Bool, _ task: Int) throws {
+        let button = try Self.clickButton(args)
+        guard button == .left || !away else { throw Self.needsFront }
         let double = args["double"] as? Bool ?? false
         clicked = nil
         if let id = args["element"] as? String {
@@ -640,7 +1217,7 @@ final class Actions {
             clicked = node.element
             var names: CFArray?
             AXUIElementCopyActionNames(node.element, &names)
-            if !double, !Screen.editable.contains(node.role), (names as? [String])?.contains(kAXPressAction) == true {
+            if button == .left, !double, !Screen.editable.contains(node.role), (names as? [String])?.contains(kAXPressAction) == true {
                 try check(task)
                 let result = AXUIElementPerformAction(node.element, kAXPressAction as CFString)
                 // A menu that stays open makes the call time out although it worked.
@@ -658,17 +1235,13 @@ final class Actions {
                     throw Self.needsFront
                 }
                 let end = (node.element.get(kAXValueAttribute) as String?)?.utf16.count ?? 0
-                if !node.element.isSecure { try? select(CFRange(location: end, length: 0), in: node.element) }
+                if !node.element.isSecure { try? select(CFRange(location: end, length: 0), in: node.element, task: task) }
                 return
             }
             guard let frame = node.element.frame, frame.width > 0, frame.height > 0 else { throw Versions<Node>.stale }
-            try mouseClick(CGPoint(x: frame.midX, y: frame.midY), double, task)
+            try mouseClick(CGPoint(x: frame.midX, y: frame.midY), double, task, button: button)
         } else {
-            guard let version = args["version"] as? Int, let x = args["x"] as? Double, let y = args["y"] as? Double else {
-                throw Failure("Give an element id, or version, x and y.")
-            }
-            guard !away else { throw Self.needsFront }
-            try mouseClick(try screen.point(version: version, x: x, y: y), double, task)
+            try mouseClick(screenshotPoint(args, away), double, task, button: button)
         }
     }
 
@@ -686,6 +1259,8 @@ final class Actions {
             if covered { DispatchQueue.main.sync { passThrough(false) } }
             if let before { CGWarpMouseCursorPosition(before) }
         }
+        try requireFront()
+        guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
         try body()
     }
 
@@ -702,14 +1277,23 @@ final class Actions {
         throw Failure("Another window covers that spot, or it is outside the app.")
     }
 
-    private func mouseClick(_ point: CGPoint, _ double: Bool, _ task: Int) throws {
+    static func clickEvents(at point: CGPoint, button: CGMouseButton, count: Int) throws -> (CGEvent, CGEvent) {
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: button == .right ? .rightMouseDown : .leftMouseDown,
+                                 mouseCursorPosition: point, mouseButton: button),
+              let up = CGEvent(mouseEventSource: nil, mouseType: button == .right ? .rightMouseUp : .leftMouseUp,
+                               mouseCursorPosition: point, mouseButton: button) else { throw Failure("Could not create mouse events.") }
+        for event in [down, up] {
+            event.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+        }
+        return (down, up)
+    }
+
+    private func mouseClick(_ point: CGPoint, _ double: Bool, _ task: Int, button: CGMouseButton = .left) throws {
         try withMouse(at: point) {
+            guard !CGEventSource.buttonState(.hidSystemState, button: button) else { throw Failure("The mouse button is held.") }
             try post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left), task)
             for count in 1...(double ? 2 : 1) {
-                let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)
-                let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
-                down?.setIntegerValueField(.mouseEventClickState, value: Int64(count))
-                up?.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                let (down, up) = try Self.clickEvents(at: point, button: button, count: count)
                 try post(down, task)
                 Thread.sleep(forTimeInterval: 0.03)
                 send(up)  // never leave the button held down, even when stopped
@@ -717,23 +1301,57 @@ final class Actions {
         }
     }
 
-    private func scroll(_ args: [String: Any], _ task: Int) throws {
-        let amount = Int32(max(1, min(100, args["amount"] as? Double ?? 10)))
-        var area = try screen.window().frame
-        if let id = args["element"] as? String { area = try screen.versions.element(id).element.frame }
-        guard let area else { throw Versions<Node>.stale }
-        let (dy, dx): (Int32, Int32) = switch args["direction"] as? String {
-        case "up": (amount, 0)
-        case "left": (0, amount)
-        case "right": (0, -amount)
-        default: (-amount, 0)
+    struct Scroll {
+        let direction: String
+        let amount: Int
+
+        init(_ args: [String: Any]) throws {
+            guard let direction = args["direction"] as? String, ["up", "down", "left", "right"].contains(direction),
+                  let amount = (args["amount"] ?? 10) as? Int, (1...100).contains(amount) else {
+                throw Failure("Give a direction (up, down, left or right) and optionally 1 to 100 lines.")
+            }
+            self.direction = direction
+            self.amount = amount
         }
-        let point = CGPoint(x: area.midX, y: area.midY)
+
+        func wheel(at point: CGPoint) throws -> CGEvent {
+            let vertical = direction == "up" || direction == "down"
+            let delta = Int32(direction == "up" || direction == "left" ? amount : -amount)
+            guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                                      wheel1: vertical ? delta : 0, wheel2: vertical ? 0 : delta, wheel3: 0) else {
+                throw Failure("Could not create a wheel event.")
+            }
+            wheel.flags = []
+            wheel.location = point
+            return wheel
+        }
+    }
+
+    private func scroll(_ args: [String: Any], _ away: Bool, _ task: Int) throws {
+        let request = try Scroll(args)
+        let point: CGPoint
+        if args["x"] != nil || args["y"] != nil {
+            point = try screenshotPoint(args, away)
+        } else {
+            guard args["element"] == nil || args["element"] is String else { throw Failure("Give an element id.") }
+            if away { return try scrollAway(request.direction, request.amount, task) }
+            let area: CGRect?
+            if let id = args["element"] as? String { area = try screen.versions.element(id).element.frame }
+            else { area = try screen.window().frame }
+            guard let area, !area.isEmpty else { throw Versions<Node>.stale }
+            point = CGPoint(x: area.midX, y: area.midY)
+        }
         try withMouse(at: point) {
-            try post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left), task)
-            let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
-            wheel?.location = point
-            try post(wheel, task)
+            guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+                throw Failure("Could not move the pointer.")
+            }
+            try post(move, task)
+            // Let the window server route the move before it chooses the wheel recipient.
+            Thread.sleep(forTimeInterval: 0.03)
+            try requireFront()
+            try requireUncovered(point)
+            guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+            try post(request.wheel(at: point), task)
         }
     }
 
@@ -765,6 +1383,7 @@ final class Actions {
         item.setString(text, forType: .string)
         // Asks clipboard managers not to keep this.
         item.setData(Data(), forType: .init("org.nspasteboard.TransientType"))
+        try check(task)
         board.clearContents()
         board.writeObjects([item])
         borrowed = (saved, board.changeCount, Date().addingTimeInterval(0.4))  // slow apps read the clipboard late
@@ -789,24 +1408,27 @@ final class Actions {
 
     static func count(_ text: String, in value: String) -> Int { value.components(separatedBy: text).count - 1 }
 
-    private func key(_ code: Int, _ flags: CGEventFlags, _ task: Int, hold: Double = 0) throws {
-        let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)
-        let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: false)
-        down?.flags = flags
-        up?.flags = flags
+    private func key(_ code: Int, _ flags: CGEventFlags, _ task: Int) throws {
+        guard !CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)),
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: false) else { throw Failure("Key unavailable or held.") }
+        down.flags = flags
+        up.flags = flags
         try post(down, task)
-        defer { send(up) }  // whatever happens, no key stays down
-        try pause(hold, task)
+        send(up)
     }
 
     private func post(_ event: CGEvent?, _ task: Int) throws {
         try check(task)
+        guard !safety.needsLook else { throw Versions<Node>.stale }
         send(event)
     }
 
     private func send(_ event: CGEvent?) {
-        event?.setIntegerValueField(.eventSourceUserData, value: Self.marker)
-        event?.post(tap: .cghidEventTap)
+        guard let event else { return }
+        screen.snapshots.expire()
+        event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+        event.post(tap: .cghidEventTap)
     }
 
     private static let keys: [String: Int] = [
@@ -902,7 +1524,7 @@ final class Actions {
     /// On the main thread, when the task is over. Not if the user has gone somewhere else by themselves.
     func returnToUser(_ task: Int) {
         defer { visit = nil }
-        guard let visit, visit.task == task, case let app = visit.from, !app.isTerminated, !safety.needsLook, let url = app.bundleURL,  // needsLook: the user is working there now
+        guard !safety.hasDraft, !chatHasDraft(), let visit, visit.task == task, case let app = visit.from, !app.isTerminated, !safety.needsLook, let url = app.bundleURL,  // needsLook: the user is working there now
               NSWorkspace.shared.frontmostApplication?.processIdentifier == safety.target else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
@@ -924,7 +1546,10 @@ final class Actions {
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = front
-        NSWorkspace.shared.openApplication(at: app.url, configuration: config)
+        try DispatchQueue.main.sync {
+            try check(task)
+            NSWorkspace.shared.openApplication(at: app.url, configuration: config)
+        }
         for _ in 0..<80 {
             Thread.sleep(forTimeInterval: 0.1)
             try check(task)

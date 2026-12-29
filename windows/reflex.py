@@ -135,7 +135,7 @@ def film(frames: list[Image.Image]) -> Image.Image:
 class Player(threading.Thread):
     """Runs the rules until they are replaced, `until` comes true, something is wrong, or nobody has watched for a minute."""
 
-    def __init__(self, plan: dict, picture: Image.Image, grab, act, guard):
+    def __init__(self, plan: dict, picture: Image.Image, grab, act, guard, release=None):
         """`picture` is what Claude saw. grab() gives the same view now, act(what, key or place) does something, guard() raises when it must stop."""
         super().__init__(daemon=True)
         for thing in plan["things"]:
@@ -146,24 +146,62 @@ class Player(threading.Thread):
             thing["color"] = picture.getpixel((int(place[0]), int(place[1]))) if place else tuple(int(thing["color"][i:i + 2], 16) for i in (1, 3, 5))
         self.engine, self.first, self.size = Reflex(plan, picture.size), plan["start"], picture.size
         self.grab, self.act, self.guard = grab, act, guard
+        self.release = release
+        self.owned = set()
+        self.cancel = threading.Event()
         self.halt, self.ended, self.frames, self.count = False, "", [], 0
         self.began = self.moved = self.watched = time.monotonic()
 
+    def check(self):
+        if self.cancel.is_set():
+            raise ValueError('Stopped.')
+        if time.monotonic() - self.watched > 60:
+            raise ValueError('Nobody watched for a minute.')
+        self.guard()
+
+    def perform(self, what, key):
+        if what == 'up' and key not in self.owned:
+            return
+        if what != 'up':
+            self.check()
+        self.act(what, key)
+        if what == 'down':
+            self.owned.add(key)
+        elif what == 'up':
+            self.owned.discard(key)
+
+    def monitor(self):
+        # A capture or UIA query can stall while a key is down. The native guard
+        # only checks task/window state; it must not depend on the COM thread.
+        while not self.cancel.wait(0.005):
+            try:
+                self.check()
+            except Exception as e:
+                self.cancel.set()
+                self.halt = True
+                self.ended = f'The rules stopped: {e}'
+                if self.release:
+                    self.release()
+                return
+
     def run(self):
+        if self.release:
+            threading.Thread(target=self.monitor, daemon=True).start()
         try:
             for key in self.first:
-                self.guard()
-                self.act("down", key)
-                time.sleep(0.04)
-                self.act("up", key)
-                time.sleep(0.04)
+                self.perform("down", key)
+                for _ in range(8):
+                    self.cancel.wait(0.005)
+                    self.check()
+                self.perform("up", key)
+                self.cancel.wait(0.04)
             before, kept = None, 0.0
             while not self.halt:
-                self.guard()
+                self.check()
                 now, frame = time.monotonic(), self.grab()
                 does, over = self.engine.step(frame, now - self.began)
                 for what, key in does:
-                    self.act(what, key)
+                    self.perform(what, key)
                 self.count += 1
                 if before is None or ImageChops.difference(before, frame).getbbox():
                     self.moved = now
@@ -181,11 +219,22 @@ class Player(threading.Thread):
         except Exception as e:
             self.ended = f"The rules stopped: {e}"
         finally:
-            for what, key in self.engine.release():
-                self.act(what, key)
+            self.cancel.set()
+            self.engine.release()
+            if self.release:
+                self.release()
+            else:
+                for key in list(self.owned):
+                    try:
+                        self.perform('up', key)
+                    except Exception as e:
+                        self.ended = f'Release failed: {e}'
 
     def stop(self):
         self.halt = True
+        self.cancel.set()
+        if self.release:
+            self.release()
         self.join(3)
 
     def watch(self, seconds: float, guard) -> tuple[str, Image.Image | None]:

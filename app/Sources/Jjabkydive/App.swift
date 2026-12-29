@@ -65,9 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
     private var tap: CFMachPort?
     private var clickMonitors: [Any] = []
-    private var hotKeyRef: EventHotKeyRef?, drawKeyRef: EventHotKeyRef?
+    private static let hotKeySignature: OSType = 0x6A6A6162
+    private var shortcut = ShortcutBinding<EventHotKeyRef>()
+    private var shortcutHandlerReady = false
+    private var drawKeyRef: EventHotKeyRef?
     private var task = 0, busy = false
-    private var approval: Int? { didSet { view.asking = approval != nil } }  // id of the question waiting for an answer
+    private var pendingRequest: String?
+    private var approval: Int? { view.job?.approval }
     private var usage = ""
     private var menuWanted = false  // opened when the task is over, so nothing Claude still does can land in it
     private var answering = false  // the box holds Claude's text and it is still growing
@@ -87,7 +91,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var modelFields: [String: String] {
         Main.isMathbong ? MathbongModels.fields(model, game: game) : ["model": model]
     }
-    private var hotKey: HotKey { HotKey.all.first { $0.name == UserDefaults.standard.string(forKey: "hotkey") } ?? HotKey.all[0] }
+    private var savedHotKey: String? { UserDefaults.standard.string(forKey: "hotkey") }
+    private var registeredHotKey: HotKey? { HotKey.all.first { $0.name == shortcut.active?.name } }
     private var view: PanelModel { panels.model }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -99,7 +104,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu?.delegate = self
 
         view.onSend = { [weak self] in self?.send($0) }
-        view.onDraft = { [weak self] in self?.suggest($0) }
+        view.onAskLocked = { [weak self] in self?.showAskLock() }
+        view.onDraft = { [weak self] in self?.draftChanged($0) }
+        view.onPause = { [weak self] in self?.pause($0) }
+        view.onStop = { [weak self] in self?.stop($0) }
+        view.onDecision = { [weak self] in self?.decide($0, $1, $2) }
         view.onEscape = { [weak self] in self?.handleEscape() }
         view.onDismiss = { [weak self] in
             guard let self, !self.busy else { return } // uncover the live answer/status while working
@@ -113,44 +122,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let record = HistoryModel()
         record.reload()
-        record.entries.filter { $0.kind == .ask }.forEach { view.remember($0.text) }
+        record.entries.compactMap(\.recall).forEach { view.remember($0) }
         watchOutsideClicks()
         bridge.onMessage = { [weak self] in self?.receive($0) }
         bridge.onExit = { [weak self] in
-            guard let self, self.busy else { return }
+            guard let self, self.busy, self.view.job?.sent == true else { return }
+            guard self.view.job?.allowsAutomaticFinish == true else { return }
+            let job = self.view.job
             self.finish()
-            self.show("\(Main.assistantName) 연결이 끊겼어. 다시 말하면 새로 연결할게.")
+            self.show("\(Main.assistantName) 연결이 끊겼어.\n" + (job?.outcome ?? "결과 미확인"))
         }
         actions.releaseFocus = { [panels] in panels.releaseKey() }
         actions.passThrough = { [panels] in panels.passThrough = $0 }
         actions.chatIsKey = { [panels] in panels.bar.isKeyWindow }
         actions.chatCovers = { [panels] in panels.contains(CGPoint(x: $0.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - $0.y)) }
-        actions.chatHasDraft = { [panels] in panels.bar.isKeyWindow && !panels.model.draft.isEmpty }
+        actions.chatHasDraft = { [panels] in panels.model.hasDraft }
         actions.mark = { [weak self] in
-            guard let self, self.approval == nil else { return }
+            guard let self, self.busy, self.approval == nil, self.view.job?.paused == false else { return }
             self.marks.add($0, label: $1)
         }
         actions.tapWorks = { [weak self] in self?.startTap() ?? false }
 
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, me in
+        shortcutHandlerReady = InstallEventHandler(GetApplicationEventTarget(), { _, event, me in
             var id = EventHotKeyID()
-            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
-                              MemoryLayout<EventHotKeyID>.size, nil, &id)
-            let app = Unmanaged<AppDelegate>.fromOpaque(me!).takeUnretainedValue()
-            id.id == 2 ? app.toggleDrawing() : app.toggle()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                                    MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
+                  id.signature == AppDelegate.hotKeySignature, let me else { return OSStatus(eventNotHandledErr) }
+            let app = Unmanaged<AppDelegate>.fromOpaque(me).takeUnretainedValue()
+            if id.id == 2, app.drawKeyRef != nil { app.toggleDrawing() }
+            else if app.shortcut.accepts(id.id) { app.toggle() }
+            else { return OSStatus(eventNotHandledErr) }
             return noErr
-        }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil)
-        registerHotKey()
-        let drawID = EventHotKeyID(signature: 0x6A6A6162, id: 2)
-        let drawFailed = RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(HotKey.drawModifiers), drawID, GetApplicationEventTarget(), 0, &drawKeyRef) != noErr
+        }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil) == noErr
+        _ = activateHotKey(savedHotKey ?? HotKey.all[0].name, persist: false)
+        if shortcutHandlerReady {
+            let drawID = EventHotKeyID(signature: Self.hotKeySignature, id: 2)
+            if RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(HotKey.drawModifiers), drawID, GetApplicationEventTarget(), 0, &drawKeyRef) != noErr {
+                drawKeyRef = nil
+            }
+        }
         panels.bar.orderFrontRegardless()  // without taking the keyboard from what the user is doing
-        if drawFailed { show("그리기 단축키 \(HotKey.drawName)를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
+        if drawKeyRef == nil { show("그리기 단축키 \(HotKey.drawName)를 쓸 수 없어. 메뉴바에서 '화면에 그리기'를 눌러줘.") }
         askPermissions()
-        _ = startTap()
-        var warm = modelFields
-        warm["type"] = "warm"
-        try? bridge.send(warm)
+        if !TaskUI.askLocked {
+            _ = startTap()
+            var warm = modelFields
+            warm["type"] = "warm"
+            try? bridge.send(warm)
+        }
         // On by default, but only once: turning it off, here or in System Settings, has to stick.
         if !UserDefaults.standard.bool(forKey: "loginAsked") { setLogin(true) }
     }
@@ -166,11 +186,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func askPermissions() {
-        let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        let trusted = TaskUI.askLocked ? AXIsProcessTrusted() : AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         let capture = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-        if !trusted || !capture {
-            show("화면을 보고 조작하려면 시스템 설정 > 개인정보 보호 및 보안에서 '손쉬운 사용'과 '화면 및 시스템 오디오 녹음'에 \(Main.appName)를 켜줘. 켠 다음 앱을 다시 실행해줘.")
-        }
+        if let notice = RequestLabels.onboarding(accessibility: trusted, capture: capture, app: Main.appName) { show(notice) }
     }
 
     private var opensAtLogin: Bool { SMAppService.mainApp.status == .enabled }
@@ -208,9 +226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return [use("/소넷", "sonnet"), use("/오퍼스", "opus"), use("/하이쿠", "haiku"), use("/게임", "game")]
         }
         return MathbongModels.ids.map { use("/" + $0, $0) } + [
-            Command(name: "/게임", what: "게임 모드 켜기/끄기", model: "game") {
+            Command(name: "/게임", what: TaskUI.askLocked ? "게임 모드 설정 저장" : "게임 모드 켜기/끄기", model: "game") {
                 $0.toggleGame()
-                $0.note($0.game ? "게임 모드를 켰어." : "게임 모드를 껐어.", 3)
+                $0.note(TaskUI.askLocked ? "게임 모드 설정만 저장했어. (\($0.game ? "켬" : "끔"))" : ($0.game ? "게임 모드를 켰어." : "게임 모드를 껐어."), 3)
             }
         ]
     }
@@ -223,21 +241,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Command(name: "/새대화", what: "새 대화 시작") { $0.newChat() },
         Command(name: "/그리기", what: "화면에 그리기") { $0.toggleDrawing() },
         Command(name: "/위치", what: "입력창을 처음 자리로") { $0.resetPlace() },
-    ] + modelCommands + [
+    ].filter { !TaskUI.askLocked || $0.name != "/새대화" } + modelCommands + [
         Command(name: "/종료", what: "\(Main.appName) 끄기") { $0.quit() },
     ]
 
     private static func use(_ name: String, _ model: String) -> Command {
         let title = models.first { $0.0 == model }!.1
-        return Command(name: name, what: Main.isMathbong ? "모델 쓰기" : "\(title) 모델 쓰기", model: model) {
+        let label = TaskUI.askLocked ? "모델 설정 저장" : (Main.isMathbong ? "모델 쓰기" : "\(title) 모델 쓰기")
+        return Command(name: name, what: label, model: model) {
             UserDefaults.standard.set(model, forKey: modelKey)
-            $0.note("이제 \(title) 모델을 써.", 3)
+            $0.note(TaskUI.askLocked ? "\(title) 모델 설정만 저장했어." : "이제 \(title) 모델을 써.", 3)
         }
     }
 
     /// The commands that begin like this, or nil for text that is meant for Claude, such as a path.
     static func matching(_ text: String) -> [Command]? {
-        guard text.hasPrefix("/"), !text.dropFirst().contains(where: { $0 == "/" || $0.isWhitespace }) else { return nil }
+        guard DraftRoute.isSlash(text) else { return nil }
         return commands.filter { $0.name.hasPrefix(text) }
     }
 
@@ -251,8 +270,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func suggest(_ draft: String) {
+        guard !busy, view.job == nil else { return }
         if approval == nil, let found = Self.matching(draft) {
-            view.showSuggestions(list(found), pickFirst: !found.isEmpty)
+            let exact = found.contains { $0.name == draft }
+            view.showSuggestions(list(found), pickFirst: TaskUI.askLocked ? exact : !found.isEmpty,
+                                 heading: TaskUI.askLocked && found.isEmpty ? (draft == "/새대화" ? RequestLabels.locked : "일치하는 명령이 없어.") : nil)
             panels.showBox()
         } else if !view.commands.isEmpty {
             view.commands = ""
@@ -282,50 +304,146 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
+    private func showAskLock() {
+        guard !busy, view.job == nil else { return }
+        view.commands = RequestLabels.notice
+        panels.linger(6, refreshBackdrop: false)
+    }
+
     private func send(_ text: String) {
-        if runCommand(text) { return }
+        guard !busy, view.job == nil, !view.hasDraft else { return }
+        switch DraftRoute.classify(text, commands: Self.commands.map(\.name)) {
+        case .locked: showAskLock(); return
+        case .local, .help: _ = runCommand(text); return
+        case .stale: return
+        case .ask: break
+        }
+        guard !TaskUI.askLocked else { showAskLock(); return }
         view.answer = ""
         view.finished = false
         marks.clear()
-        let strokes = drawing.strokes
+        let focused = view.focusOnly
+        let strokes = focused ? [] : drawing.strokes
         stopDrawing()
-        if let id = approval {
-            approval = nil
-            work("확인했어")
-            post(["type": "reply", "id": id, "task": task, "text": text])
-            return
-        }
-        view.remember(text)  // not a reply: an old "yes" must not be two keys away from the next question
+        view.remember(HistoryText.sanitized(text))  // redact the recall copy only
         actions.safety.block()  // the old task must not act any more, whatever Python does
         task += 1
         menuWanted = false
         let front = NSWorkspace.shared.frontmostApplication
-        let drawnOn = Drawing.areas(strokes).map(Self.window(under:))
-        let target = drawnOn.first.flatMap { $0 }.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? front
-        if target != front { target?.activate() }
         busy = true
-        actions.safety.prepare()
-        actions.safety.target = target?.processIdentifier
-        work("생각 중")
         let current = task, mode = mode, fields = modelFields
+        let initial = TaskUI(id: current, focused: focused)
+        pendingRequest = text
+        view.job = initial
+        if !panels.bar.isVisible { panels.bar.orderFrontRegardless() }
+        actions.safety.prepare()
+        actions.safety.target = front?.processIdentifier
+        actions.safety.begin(current)
+        work(focused ? "포커스 영역 확인 중" : "현재 창 확인 중")
+        guard !view.hasDraft, let revision = actions.safety.permission(current) else { stop(current); return }
         Actions.queue.async { [self] in
-            actions.screen.target = target
-            actions.safety.target = target?.processIdentifier  // again, after anything the old task still had in this queue
-            actions.screen.forget()
-            let title = AXIsProcessTrusted() ? (try? actions.screen.window().label) ?? "" : ""
-            let circled = strokes.isEmpty ? nil : circled(strokes, on: drawnOn)
-            let isPrivate = Self.isPrivate(target?.bundleIdentifier ?? "")
-            let seen = circled == nil && !isPrivate && AXIsProcessTrusted() ? try? actions.screen.look() : nil  // saves Claude from asking for it
+            guard actions.safety.permission(current) == revision else { return captureFailed(current) }
+            actions.screen.target = front
+            var state = initial
+            let frame: CGRect?, message: [String: Any]?
+            let drawingWindow: AXUIElement?, drawingFocus: AXUIElement?
+            do {
+                let game = fields["model"] == "game"
+                try actions.beginTask(current, focusOnly: focused, game: game && strokes.isEmpty)
+                guard actions.safety.permission(current) == revision else { return captureFailed(current) }
+                if focused {
+                    drawingWindow = nil; drawingFocus = nil
+                    let seen = try actions.observe(task: current, revision: revision)
+                    guard let path = actions.screen.targetPath, let pinned = actions.screen.targetFrame else { return captureFailed(current) }
+                    frame = pinned
+                    state.path = path
+                    message = state.ask(text, mode: mode, fields: fields, screen: seen.text, capture: seen.capture?.ipc)
+                } else {
+                    let drawnOn = Drawing.areas(strokes).map(Self.window(under:))
+                    let target = drawnOn.first.flatMap { $0 }.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? front
+                    if !strokes.isEmpty {
+                        guard let target, DispatchQueue.main.sync(execute: { [self] in
+                            guard current == self.task, self.busy, !self.view.hasDraft, self.actions.safety.permission(current) == revision,
+                                  self.actions.safety.retarget(target.processIdentifier, current) else { return false }
+                            return target == front || target.activate()
+                        }) else { return captureFailed(current) }
+                        actions.screen.target = target
+                        try actions.beginTask(current, focusOnly: false, game: game)
+                    }
+                    let area = strokes.isEmpty ? nil : circled(strokes, on: drawnOn, task: current, revision: revision)
+                    let window = try? actions.screen.window()
+                    drawingWindow = strokes.isEmpty ? nil : window
+                    drawingFocus = strokes.isEmpty ? nil : target.flatMap { AXUIElement.app($0.processIdentifier).child(kAXFocusedUIElementAttribute) }
+                    frame = window?.frame
+                    let title = window?.label ?? "", app = target?.localizedName ?? ""
+                    state.path = [app, title].filter { !$0.isEmpty }.joined(separator: " › ")
+                    if state.path.isEmpty { state.path = "창 미확인" }
+                    let seen = area == nil && !Self.isPrivate(target?.bundleIdentifier ?? "") ? try? actions.observe(task: current, revision: revision) : nil
+                    message = state.ask(text, mode: mode, fields: fields, screen: seen?.text, capture: seen?.capture?.ipc,
+                                        app: app, window: title, circled: area)
+                }
+            } catch { return captureFailed(current) }
+            guard let message else { return captureFailed(current) }
+            let path = state.path
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
-                actions.safety.begin(current)
-                var ask: [String: Any] = ["type": "ask", "task": current, "text": text, "app": target?.localizedName ?? "", "window": title,
-                                          "approval": mode]
-                for (key, value) in fields { ask[key] = value }
-                ask["circled"] = circled
-                ask["screen"] = seen
-                post(ask)
+                guard !view.hasDraft, actions.safety.permission(current) == revision else { return captureFailed(current) }
+                let expectedTarget = actions.safety.target
+                do {
+                    try bridge.prepareAsk { [weak self] generation, _ in
+                        guard let self, current == self.task, self.busy else { return }
+                        let capture = message["capture"] as? [String: Any]
+                        let captureID = capture?["id"] as? String
+                        let screenValid = message["screen"] == nil || (captureID.map {
+                            self.actions.validateSnapshot($0, task: current, revision: revision)
+                        } ?? false)
+                        let drawingValid: Bool
+                        if message["circled"] != nil, let pid = expectedTarget, let drawingWindow {
+                            let app = AXUIElement.app(pid)
+                            drawingValid = self.actions.safety.target == pid && Self.focusedWindow(pid) == drawingWindow
+                                && app.child(kAXFocusedUIElementAttribute) == drawingFocus
+                                && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                        } else { drawingValid = message["circled"] == nil }
+                        let captureValid = screenValid && drawingValid
+                        let check = PendingAskGuard(task: current, revision: revision, generation: generation, target: expectedTarget)
+                        guard check.permits(task: self.task, revision: self.actions.safety.permission(current),
+                                            generation: generation, target: self.actions.safety.target,
+                                            busy: self.busy, paused: self.view.job?.paused != false,
+                                            sent: self.view.job?.sent != false, draft: self.view.hasDraft,
+                                            captureValid: captureValid, connected: self.bridge.isCurrent(generation)) else {
+                            self.captureFailed(current)
+                            return
+                        }
+                        // Snapshot validation can take time. Recheck all mutable
+                        // task state after it and immediately before the write.
+                        guard self.actions.safety.permission(current) == revision, self.actions.safety.target == expectedTarget,
+                              self.view.job?.paused == false, self.view.job?.sent == false, !self.view.hasDraft,
+                              self.bridge.isCurrent(generation),
+                              captureID.map({ self.actions.validateSnapshot($0, task: current, revision: revision) }) ?? (message["screen"] == nil),
+                              self.actions.safety.permission(current) == revision, self.actions.safety.target == expectedTarget,
+                              self.task == current, self.busy, self.view.job?.paused == false, self.view.job?.sent == false,
+                              !self.view.hasDraft, self.bridge.isCurrent(generation) else { self.captureFailed(current); return }
+                        do {
+                            try self.bridge.sendPrepared(message, generation: generation)
+                            self.view.job?.path = focused ? path.replacingOccurrences(of: "Focus / ", with: "포커스 › ") : path
+                            if let frame { self.marks.highlight(frame) }
+                            self.view.job?.sent = true
+                            self.pendingRequest = nil
+                            self.work("생각 중")
+                        } catch { self.captureFailed(current) }
+                    }
+                } catch { captureFailed(current) }
             }
+        }
+    }
+
+    private func captureFailed(_ current: Int) {
+        DispatchQueue.main.async { [self] in
+            guard current == task, busy, view.job?.sent == false, view.job?.paused == false else { return }
+            let request = pendingRequest
+            finish()
+            show("대상을 확인하지 못해 요청과 화면을 보내지 않았어. 읽을 영역에 포커스를 두고 다시 요청해줘."
+                 + (request.map { "\n보내지 않은 요청:\n" + $0 } ?? ""))
         }
     }
 
@@ -336,17 +454,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// What the user drew around: the elements there, and a picture with the drawing on it.
-    private func circled(_ all: [[CGPoint]], on windows: [Window?]) -> [String: Any] {
+    private func circled(_ all: [[CGPoint]], on windows: [Window?], task: Int, revision: Int) -> [String: Any] {
         guard let window = windows[0] else { return ["text": "The user drew where there is no app window."] }
+        guard actions.safety.permission(task) == revision else { return [:] }
         do { try actions.screen.select(windowAt: window.frame) } catch {
             return ["text": (error as? Failure)?.text ?? error.localizedDescription]
         }
         let strokes = zip(all, windows).filter { $1 == window }.map(\.0)
         var text = "", image: String?
+        guard actions.safety.permission(task) == revision else { return [:] }
         do {
             _ = try actions.screen.look()  // what a click on something circled is compared with
             text = try actions.screen.look(within: Drawing.areas(strokes))
         } catch { text = (error as? Failure)?.text ?? error.localizedDescription }
+        guard actions.safety.permission(task) == revision else { return [:] }
         do {
             let shot = try actions.screen.screenshot(strokes: strokes)
             text += "\n" + shot.text
@@ -376,6 +497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleDrawing() {
         if drawing.isActive { stopDrawing(); return }
+        guard view.job?.paused != true else { return }
         guard approval == nil else { NSSound.beep(); return }  // answer the question first
         if busy { escape() }  // Claude must not click into the drawing
         marks.clear()
@@ -390,19 +512,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.drawing = false
     }
 
-    private func post(_ message: [String: Any]) {
+    private func post(_ message: [String: Any], stopNotice: String? = nil) {
+        guard TaskUI.allowsOutbound(message["type"] as? String) else { return }
         do { try bridge.send(message) } catch {
+            if let stopNotice { show(stopNotice + "\n에이전트에 중지를 알리지 못했어."); return }
+            guard view.job?.allowsAutomaticFinish != false else { return }
+            let job = view.job
             finish()
-            show("\(Main.assistantName) 쪽을 실행하지 못했어. \(Main.buildScript)를 다시 실행해줘. (\(error.localizedDescription))")
+            show("\(Main.assistantName) 연결 실패. 앱을 다시 실행해줘. (\(error.localizedDescription))\n" + (job?.outcome ?? "결과 미확인"))
         }
     }
 
+    private func draftChanged(_ text: String) {
+        if busy {
+            let editing = view.hasDraft
+            actions.safety.setDraft(editing, task: task)
+            if editing { pause(task, typing: true) }
+            else if view.job?.paused == true { work("일시 정지") }
+        } else { suggest(text) }
+    }
+
+    private func pause(_ current: Int, typing: Bool = false) {
+        guard current == task, busy, let job = view.job else { return }
+        job.submission.close()
+        guard actions.safety.setPaused(true, task: current) else { return }
+        if job.approval != nil { view.answer = "" }
+        view.job?.pause()
+        if !panels.bar.isVisible { panels.bar.orderFrontRegardless() }
+        work(typing ? "작성 중이라 기다리는 중" : "일시 정지")
+        if !job.paused && job.sent { post(["type": "pause", "task": current]) }
+    }
+
+    private static func focusedWindow(_ pid: pid_t?) -> AXUIElement? {
+        guard let pid, pid != getpid(), let window = AXUIElement.app(pid).child(kAXFocusedWindowAttribute), window.pid == pid else { return nil }
+        return window
+    }
+
+    private func decide(_ current: Int, _ id: Int, _ yes: Bool) {
+        guard current == task, busy, view.job?.permitsDecision(id, task: current) == true, !view.hasDraft else { return }
+        guard let revision = actions.safety.permission(current), view.job?.approvalRevision == revision else {
+            pause(current)
+            work("화면이 바뀌어 승인을 취소했어")
+            return
+        }
+        view.job?.clearApproval()
+        view.answer = ""
+        work(yes ? "승인했어" : "거절했어")
+        post(["type": "reply", "id": id, "task": task, "text": yes ? "네" : "", "rejected": !yes])
+    }
+
+    private func stop(_ current: Int) {
+        guard current == task, busy, let job = view.job else { return }
+        let unsent = !job.sent ? pendingRequest : nil
+        finish()
+        task += 1  // retire the task before showing or notifying Stop
+        marks.clear()
+        show(job.stopNotice + (unsent.map { "\n보내지 않은 요청:\n" + $0 } ?? ""))
+        if let id = job.stopRequest(task: current) { post(["type": "stop", "task": id], stopNotice: job.stopNotice) }
+    }
+
     private func finish() {
+        view.job?.submission.close()
         actions.safety.block()
         busy = false
         actions.returnToUser(task)
         menuWanted = false
-        approval = nil
+        view.job = nil
+        pendingRequest = nil
         answering = false
         view.status = ""
     }
@@ -414,16 +590,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func escape() {
         if drawing.isActive {
             stopDrawing()
-        } else if let id = approval {
-            approval = nil
-            show("거절했어.")
-            post(["type": "reply", "id": id, "task": task, "rejected": true])
         } else if busy {
-            finish()
-            marks.clear()
-            show("멈췄어.")
-            post(["type": "stop", "task": task])
-            task += 1  // whatever still arrives belongs to the past
+            // Escape stops work. The approval panel's Reject button is separate.
+            stop(task)
         } else if marks.isShowing || panels.box.isVisible {
             marks.clear()
             panels.hideBox()
@@ -436,59 +605,147 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.safety.inputSeen()
         if panels.bar.isVisible && panels.bar.isKeyWindow {
             _ = view.dismissSuggestions()
-            panels.bar.orderOut(nil)
-        } else { panels.openBar() }
+            if busy { panels.releaseKey() } else { panels.bar.orderOut(nil) }
+        } else { openBar() }
     }
 
     private func receive(_ message: [String: Any]) {
-        guard let type = message["type"] as? String, message["task"] as? Int == task, busy else { return }
+        guard let type = message["type"] as? String, let receivedTask = message["task"] as? Int,
+              receivedTask == task, busy, TaskUI.acceptsCallback(job: view.job, task: receivedTask) else { return }
         let text = message["text"] as? String ?? ""
         // Nothing may replace or extend a question the user is about to answer.
-        if approval != nil, type == "delta" || type == "status" { return }
+        if approval != nil || view.job?.paused == true, type == "delta" || type == "status" { return }
         switch type {
         case "delta":
+            guard view.job?.awaitingSubmissionEvidence != true else { return }
             view.status = ""
             if answering { view.answer += text } else if !text.allSatisfy(\.isNewline) {
                 show(text)
                 answering = true
             }
         case "status": work(text)
+        case "progress": view.job?.recordProgress(text)
         case "usage": usage = text
         case "approve":
-            guard let id = message["id"] as? Int else { return }
-            approval = id
+            guard let id = message["id"] as? Int, view.job?.accept(id, task: task) == true else { return }
+            guard view.job?.permits("look", task: task) == true,
+                  let revision = actions.safety.permission(task), !view.hasDraft else {
+                post(["type": "reply", "task": task, "id": id, "rejected": true]); return
+            }
+            let question = view.job?.present(message, id: id) ?? text
+            view.job?.approvalRevision = revision
             marks.clear()  // Claude's labels must not cover or decorate the question
             view.status = ""
-            show(text)
+            show(question)
             if !panels.bar.isVisible { panels.bar.orderFrontRegardless() }
         case "call":
-            guard let id = message["id"] as? Int, let tool = message["tool"] as? String else { return }
+            guard let id = message["id"] as? Int, let tool = message["tool"] as? String,
+                  view.job?.accept(id, task: task) == true else { return }
             let args = message["args"] as? [String: Any] ?? [:], current = task
+            let submitting = args["_draftToken"] != nil || args["_submitBeforeMs"] != nil
+            var denial: [String: Any] = ["type": "result", "id": id, "task": current, "ok": false,
+                                         "text": "Task unavailable. Never retry interrupted input."]
+            if submitting { denial["submissionDispatch"] = "not_dispatched" }
+            guard let job = view.job, job.permits(tool, task: current), !view.hasDraft,
+                  !submitting || (["press_key", "press_keys"].contains(tool) && (args["_draftToken"] as? String)?.isEmpty == false
+                    && SubmissionDeadline(args["_submitBeforeMs"])?.isLive(at: SubmissionDeadline.now()) == true),
+                  let revision = actions.safety.permission(current) else {
+                if submitting { view.job?.submission.rejectUnclaimed() }
+                post(denial); return
+            }
             if tool == "own" {
+                actions.screen.snapshots.expire()
                 post(own(args["do"] as? String ?? "", confirmed: args["confirmed"] as? Bool ?? false).merging(["type": "result", "id": id, "task": current]) { $1 })
                 return
             }
             if tool == "events" {
-                addEvents(args["events"] as? [[String: Any]] ?? []) { [self] ok, text in
-                    if current == task { post(["type": "result", "id": id, "task": current, "ok": ok, "text": text]) }
+                actions.screen.snapshots.expire()
+                addEvents(args["events"] as? [[String: Any]] ?? [], revision: revision) { [self] ok, text in
+                    if current == task, busy { post(["type": "result", "id": id, "task": current, "ok": ok, "text": text]) }
                 }
                 return
             }
             Actions.queue.async { [self] in
-                var result = actions.run(tool, args, task: current)
+                let safety = actions.safety
+                guard safety.allows(current) else { return }
+                if submitting {
+                    var result = actions.run(tool, args, task: current, expectedRevision: revision, submission: job.submission)
+                    result.merge(["type": "result", "id": id, "task": current]) { $1 }
+                    let response = result
+                    DispatchQueue.main.async { [self] in
+                        guard current == task, busy, TaskUI.acceptsCallback(job: view.job, task: current) else { return }
+                        // No observations on this path. If interrupted, retain
+                        // only dispatch evidence, not the earlier result.
+                        if view.job?.permitsDelivery(task: current, receivedEpoch: job.epoch) == true,
+                           safety.permission(current) == revision {
+                            post(response)
+                        } else if let dispatch = response["submissionDispatch"] as? String {
+                            post(["type": "result", "id": id, "task": current, "ok": false,
+                                  "text": "Submission interrupted. Do not retry.", "submissionDispatch": dispatch])
+                        }
+                    }
+                    return
+                }
+                let rejected: [String: Any] = ["type": "result", "task": current, "id": id, "ok": false,
+                                               "text": "Original window unavailable or task interrupted. No observation shared. Do not replay."]
+                guard safety.permission(current) == revision else {
+                    DispatchQueue.main.async { [self] in if current == task, busy { post(rejected) } }
+                    return
+                }
+                let checking = tool == "look" && args["_checkSnapshot"] != nil
+                let before = checking ? nil : Self.focusedWindow(safety.target)
+                guard safety.permission(current) == revision else {
+                    DispatchQueue.main.async { [self] in if current == task, busy { post(rejected) } }
+                    return
+                }
+                var result = actions.run(tool, args, task: current, expectedRevision: revision)
+                guard safety.permission(current) == revision else {
+                    DispatchQueue.main.async { [self] in if current == task, busy { post(rejected) } }
+                    return
+                }
+                let success = result["ok"] as? Bool == true
+                let after = checking ? nil : Self.focusedWindow(safety.target)
+                let stable = safety.permission(current) == revision
+                let observation = result["screen"] != nil || result["image"] != nil
+                let deliveryWindow = tool == "open_app" ? after : before
+                let changed = observation && deliveryWindow != after
+                var breadcrumb: String?
+                if success, stable, !changed, (observation || tool == "open_app"), !actions.screen.focusOnly {
+                    breadcrumb = [actions.screen.target?.localizedName, deliveryWindow?.label].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " › ")
+                }
                 result.merge(["type": "result", "id": id, "task": current]) { $1 }
-                DispatchQueue.main.async { [self] in if current == task { post(result) } }
+                let response = result, newPath = breadcrumb
+                let snapshotID = (result["capture"] as? [String: Any])?["id"] as? String
+                    ?? (checking && success ? args["_checkSnapshot"] as? String : nil)
+                DispatchQueue.main.async { [self] in
+                    guard current == task, busy else { return }
+                    guard stable, !changed, view.job?.permitsDelivery(task: current, receivedEpoch: job.epoch) == true,
+                          safety.permission(current) == revision,
+                          !observation || deliveryWindow == Self.focusedWindow(safety.target),
+                          snapshotID.map({ actions.validateSnapshot($0, task: current, revision: revision) }) ?? true,
+                          safety.permission(current) == revision else {
+                        post(rejected)
+                        return
+                    }
+                    if let newPath, !newPath.isEmpty { view.job?.path = newPath }
+                    post(response)
+                }
             }
         case "error":
+            guard let job = view.job, job.allowsAutomaticFinish else { return }
             finish()
-            show(message["message"] as? String ?? "알 수 없는 오류")
+            show((message["message"] as? String ?? "알 수 없는 오류") + "\n" + job.outcome)
         case "done":
-            let opensMenu = menuWanted
+            guard var job = view.job, job.allowsAutomaticFinish else { return }
+            job.recordCompletion(message)
+            let current = task, opensMenu = menuWanted && approval == nil
             finish()
             // Not from here: an open menu holds up this call, and with it every message, until it closes.
-            if opensMenu { perform(#selector(openMenu), with: nil, afterDelay: 0.2, inModes: [.common]) }
+            if opensMenu { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in
+                if task == current && !busy && !view.hasDraft { openMenu() }
+            } }
             view.finished = true
-            show(view.answer.isEmpty ? "끝났어." : view.answer)
+            show(job.completionNotice(answer: view.answer))
             NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                                  userInfo: [.announcement: view.answer, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         default: break
@@ -512,15 +769,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "model" where Main.isMathbong && value == "game": UserDefaults.standard.set(true, forKey: "mathbong_game")
         case "approval" where Self.modes.contains { $0.0 == value }: UserDefaults.standard.set(value, forKey: "mode")
         case "hotkey" where HotKey.all.contains { $0.name == value }:
-            UserDefaults.standard.set(value, forKey: "hotkey")
-            registerHotKey()
-            ok = hotKeyRef != nil
+            ok = activateHotKey(value, persist: true)
         case "login" where ["on", "off"].contains(value):
             setLogin(value == "on")
             ok = opensAtLogin == (value == "on")
         default: ok = false
         }
-        let now = "Now: model \(model)\(game ? " (game)" : ""), approval \(mode), shortcut \(hotKey.name), open at login \(opensAtLogin ? "on" : "off")."
+        let keyStatus = shortcut.active?.name ?? "none registered"
+        let now = "Now: model \(model)\(game ? " (game)" : ""), approval \(mode), shortcut \(keyStatus), open at login \(opensAtLogin ? "on" : "off")."
         return ["ok": ok, "text": (ok ? "Done. " : "That did not work. ") + now]
     }
 
@@ -532,11 +788,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
 
     /// Straight into the calendar, all or nothing. Needs only the permission to add, so existing events cannot be read.
-    private func addEvents(_ list: [[String: Any]], _ done: @escaping (Bool, String) -> Void) {
+    private func addEvents(_ list: [[String: Any]], revision: Int, _ done: @escaping (Bool, String) -> Void) {
         let store = EKEventStore(), current = task
         store.requestWriteOnlyAccessToEvents { granted, _ in
             DispatchQueue.main.async { [self] in
                 guard current == task, busy else { return }
+                guard actions.safety.permission(current) == revision, !view.hasDraft else { return done(false, "Interrupted. Do not retry.") }
                 guard granted, let calendar = store.defaultCalendarForNewEvents else {
                     return done(false, "No permission for the calendar. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 캘린더에서 \(Main.appName)를 켜줘.")
                 }
@@ -550,6 +807,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         (event.startDate, event.endDate, event.isAllDay, event.calendar) = (start, end, item["all_day"] as? Bool ?? false, calendar)
                         try store.save(event, span: .thisEvent, commit: false)
                     }
+                    guard actions.safety.permission(current) == revision else { return done(false, "Interrupted. Do not retry.") }
+                    actions.screen.snapshots.expire()
                     try store.commit()
                     done(true, "Added \(list.count) events to the calendar \"\(calendar.title)\". No need to check.")
                 } catch { done(false, "The calendar refused: \(error.localizedDescription) Nothing was added.") }
@@ -608,12 +867,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch type {
         case .keyDown:
             let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            if code == kVK_Escape, panels.bar.isKeyWindow, view.input?.hasMarkedText() == true { return true }
             if code == kVK_Escape, atTarget || panels.bar.isKeyWindow {
                 if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { handleEscape() }
                 return false
             }
             let pressed = event.flags.intersection([.maskControl, .maskShift, .maskAlternate, .maskCommand])
-            if !atTarget || panels.bar.isKeyWindow || (code == hotKey.code && pressed == hotKey.flags) { safety.inputSeen() } else { safety.intervened() }
+            // A blocked Return is not new typing. Don't interrupt a pending capture
+            // or invalidate an approval before the editor can commit its IME range.
+            if panels.bar.isKeyWindow, code == kVK_Return || code == kVK_ANSI_KeypadEnter,
+               !pressed.contains(.maskShift) { return true }
+            let isShortcut = registeredHotKey.map { code == $0.code && pressed == $0.flags } ?? false
+            if !isShortcut,
+               TaskUI.typing(code: code, pid: event.getIntegerValueField(.eventSourceUnixProcessID),
+                             command: pressed.contains(.maskCommand), control: pressed.contains(.maskControl)) {
+                if !panels.bar.isKeyWindow {
+                    safety.typedExternally(task: task)
+                }
+                pause(task, typing: true)
+            }
+            if !atTarget || panels.bar.isKeyWindow || isShortcut { safety.inputSeen() } else { safety.intervened() }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel:
             // Event locations count from the top of the main screen, windows from its bottom.
             let top = NSScreen.screens.first?.frame.maxY ?? 0
@@ -634,13 +907,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Menu
 
-    private func registerHotKey() {
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
-        hotKeyRef = nil
-        let id = EventHotKeyID(signature: 0x6A6A6162, id: 1)
-        if RegisterEventHotKey(UInt32(hotKey.code), UInt32(hotKey.carbon), id, GetApplicationEventTarget(), 0, &hotKeyRef) != noErr {
-            show("단축키 \(hotKey.name)를 쓸 수 없어. 메뉴바에서 다른 걸 골라줘.")
+    private func activateHotKey(_ name: String, persist: Bool) -> Bool {
+        let ready = shortcutHandlerReady
+        let success = shortcut.activate(name, register: { candidate, id in
+            guard ready, let key = HotKey.all.first(where: { $0.name == candidate }) else { return nil }
+            var ref: EventHotKeyRef?
+            let eventID = EventHotKeyID(signature: Self.hotKeySignature, id: id)
+            guard RegisterEventHotKey(UInt32(key.code), UInt32(key.carbon), eventID, GetApplicationEventTarget(),
+                                      UInt32(kEventHotKeyExclusive), &ref) == noErr else { return nil }
+            return ref
+        }, unregister: { UnregisterEventHotKey($0) == noErr }, save: persist ? { UserDefaults.standard.set($0, forKey: "hotkey") } : nil)
+        if !success {
+            let fallback = shortcut.active.map { "기존 단축키 \($0.name)를 계속 쓸 수 있어." }
+                ?? "메뉴바에서 입력창을 열거나 다른 단축키를 골라줘."
+            show("단축키 \(name)를 등록하지 못했어. \(fallback)")
         }
+        return success
     }
 
     func menuWillOpen(_ menu: NSMenu) { actions.safety.menuOpen = true }
@@ -660,26 +942,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return sub
         }
         if Main.isMathbong { menu.addItem(withTitle: Main.appName, action: nil, keyEquivalent: "") }
-        add(Main.isMathbong ? "입력창 열기 (\(hotKey.name))" : "입력창 열기", to: menu, #selector(openBar))
+        menu.addItem(withTitle: bridge.buildStatus, action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: BundleFileSnapshot.scopeNotice, action: nil, keyEquivalent: "")
+        if !TaskUI.askLocked {
+            menu.addItem(withTitle: bridge.timingStatus, action: nil, keyEquivalent: "")
+            let features = ["focus": "영역 읽기", "progress": "진행 표시", "game_input": "게임 입력"]
+            menu.addItem(withTitle: "네이티브 지원 항목 · " + TaskUI.capabilities.compactMap { features[$0] }.joined(separator: " · "), action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "입력 감지 · " + (tap.map { CGEvent.tapIsEnabled(tap: $0) } == true ? "사용 중" : "사용 불가"), action: nil, keyEquivalent: "")
+        }
+        let status = RequestLabels.status(connected: bridge.connected, game: modelFields["model"] == "game", focused: view.focusOnly)
+        menu.addItem(withTitle: status, action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: RequestLabels.permissions(accessibility: AXIsProcessTrusted(), capture: CGPreflightScreenCaptureAccess()), action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        let keyHint = Main.isMathbong ? shortcut.active.map { " (\($0.name))" } ?? "" : ""
+        add("입력창 열기" + keyHint, to: menu, #selector(openBar))
         add("마지막 답변 다시 보기", to: menu, #selector(showAgain))
         add("작업 기록 보기", to: menu, #selector(openHistory))
-        add("화면에 그리기 (\(HotKey.drawName))", to: menu, #selector(toggleDrawing))
+        add("화면에 그리기" + (drawKeyRef == nil ? "" : " (\(HotKey.drawName))"), to: menu, #selector(toggleDrawing))
         add("위치 처음으로", to: menu, #selector(resetPlace))
-        add("새 대화", to: menu, #selector(newChat))
+        if !TaskUI.askLocked { add("새 대화", to: menu, #selector(newChat)) }
         if !usage.isEmpty { menu.addItem(withTitle: usage, action: nil, keyEquivalent: "") }
         menu.addItem(.separator())
-        let modes = submenu("승인"), models = submenu("모델"), keys = submenu("단축키")
+        let modes = submenu(RequestLabels.preference("승인")), models = submenu(RequestLabels.preference("모델")), keys = submenu("단축키")
         for (id, title) in Self.modes { add(title, to: modes, #selector(pickMode), id, on: id == mode) }
         let selected = model
         for (id, title) in Self.models { add(title, to: models, #selector(pickModel), id, on: id == selected) }
-        if Main.isMathbong { add("게임 모드", to: menu, #selector(toggleGame), on: game) }
-        for key in HotKey.all { add(key.name, to: keys, #selector(pickHotKey), key.name, on: key.name == hotKey.name) }
+        if Main.isMathbong { add(RequestLabels.preference("게임 모드"), to: menu, #selector(toggleGame), on: game) }
+        let activeName = shortcut.active?.name
+        let unavailableSavedName = activeName == nil ? savedHotKey : nil
+        if activeName == nil { keys.addItem(withTitle: "등록된 단축키 없음", action: nil, keyEquivalent: "") }
+        if let unavailableSavedName, !HotKey.all.contains(where: { $0.name == unavailableSavedName }) {
+            keys.addItem(withTitle: "저장된 단축키 \(unavailableSavedName) · 사용 불가", action: nil, keyEquivalent: "")
+        }
+        for key in HotKey.all {
+            let title = key.name == unavailableSavedName ? key.name + " · 저장됨, 사용 불가" : key.name
+            add(title, to: keys, #selector(pickHotKey), key.name, on: key.name == activeName)
+        }
         menu.addItem(.separator())
         add("로그인할 때 자동 실행", to: menu, #selector(toggleLogin), on: opensAtLogin)
         add("종료", to: menu, #selector(quit))
     }
 
-    @objc private func openBar() { panels.openBar() }
+    @objc private func openBar() {
+        panels.openBar()
+        view.reopenSuggestions()
+    }
     @objc private func openHistory() { panels.history.open() }
     @objc private func resetPlace() { panels.resetPlace() }
     @objc private func showAgain() {
@@ -691,12 +998,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: Self.modelKey) }
     @objc private func toggleGame() { UserDefaults.standard.set(!game, forKey: "mathbong_game") }
     @objc private func pickHotKey(_ item: NSMenuItem) {
-        UserDefaults.standard.set(item.representedObject, forKey: "hotkey")
-        registerHotKey()
+        guard let name = item.representedObject as? String, HotKey.all.contains(where: { $0.name == name }) else { return }
+        _ = activateHotKey(name, persist: true)
     }
     @objc private func toggleLogin() { setLogin(!opensAtLogin) }
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func newChat() {
+        guard view.job?.paused != true else { return }
+        guard !TaskUI.askLocked else { showAskLock(); return }
         finish()
         stopDrawing()
         task += 1
@@ -714,6 +1023,26 @@ func selfCheck() {
         if !ok { exit(1) }
     }
     func fails(_ body: () throws -> Void) -> Bool { do { try body(); return false } catch { return true } }
+    // Construct native events only; never post them or move the pointer here.
+    do {
+        let point = CGPoint(x: 123, y: 456)
+        let button = try Actions.clickButton(["button": "right"])
+        let (down, up) = try Actions.clickEvents(at: point, button: button, count: 1)
+        expect(down.type == .rightMouseDown && up.type == .rightMouseUp && [down, up].allSatisfy {
+            $0.location == point && $0.getIntegerValueField(.mouseEventButtonNumber) == 1 && $0.getIntegerValueField(.mouseEventClickState) == 1
+        }, "right click builds a matched native pair")
+        expect((try? Actions.clickButton([:])) == .left && fails { _ = try Actions.clickButton(["button": "right", "double": true]) }
+               && fails { _ = try Actions.clickButton(["button": "middle"]) }, "default left and rejected click combinations")
+        for (direction, y, x) in [("up", 1, 0), ("down", -10, 0), ("left", 0, 100), ("right", 0, -37)] {
+            var args: [String: Any] = ["direction": direction]
+            if direction != "down" { args["amount"] = abs(y + x) }
+            let wheel = try Actions.Scroll(args).wheel(at: point)
+            expect(wheel.type == .scrollWheel && wheel.location == point && wheel.getIntegerValueField(.scrollWheelEventIsContinuous) == 0
+                   && wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1) == Int64(y)
+                   && wheel.getIntegerValueField(.scrollWheelEventDeltaAxis2) == Int64(x), "native line wheel \(direction) at the requested point")
+        }
+        expect([0, 101].allSatisfy { amount in fails { _ = try Actions.Scroll(["direction": "up", "amount": amount]) } }, "wheel line limits")
+    } catch { expect(false, "native event creation: \(error)") }
     expect(Screen.isRepeated("회의 시간", in: "박지훈 회의 시간 변경") && !Screen.isRepeated("삭제", in: "박지훈") && !Screen.isRepeated("박지훈", in: ""),
            "text already in its table cell is listed once")
     expect(AppDelegate.isPrivate("com.1password.1password") && AppDelegate.isPrivate("com.apple.Passwords") && !AppDelegate.isPrivate("com.google.Chrome"),
