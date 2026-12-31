@@ -620,6 +620,9 @@ async def test_hidden_parts_are_announced():
     await s.agent.ask_user("쓰기\n---\npassword=hunter2secret\n---", preview="password=hunter2secret")
     await s.agent.ask_user("쓰기\n---\n안녕\n---", preview="안녕")
     assert s.questions[0].startswith("주의:") and "hunter2" not in s.questions[0] and s.questions[1].startswith("쓰기")
+    s = Swift("every", [YES])  # a typed draft is kept masked, and must still be announced when it is sent
+    await s.agent.ask_user("전송\n---\npassword=[masked]\n---", preview="password=[masked]")
+    assert s.questions[0].startswith("주의:")
 
 
 async def test_front_is_named():

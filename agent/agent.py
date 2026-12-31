@@ -1172,7 +1172,8 @@ class Agent:
         if epoch != self.epoch:
             raise Refused(REFRESH)
         shown, safe = mask(question), sanitized(preview)
-        if shown != question or safe != preview:  # the action uses the real text, so the user must know that this is not all of it
+        # The action uses the real text, so the user must know that this is not all of it. A draft arrives here already masked.
+        if '[masked]' in shown or any('[masked]' in str(v) for v in safe.values()):
             shown = HIDDEN + shown
         answer = sanitized(await self.request("approve", text=shown, **safe))
         if answer.get("rejected"):
