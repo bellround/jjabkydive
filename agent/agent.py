@@ -618,6 +618,7 @@ CURSOR_EXPIRED = 'Observation cursor expired. Call look without a cursor for a n
 def cursor_instruction(cursor):
     return f'Continue this observation with look(cursor="{cursor}").'
 RESUME_PROOF = 'resume_proof'
+HIDDEN = '주의: 비밀번호나 키처럼 보이는 부분은 [masked]로 가렸어. 실제로는 원래 글이 그대로 쓰여. '
 PROOF_REQUIRED = 'Review the fresh look result. Pass its resume_proof as a top-level argument to each non-look screen tool for the rest of this resume epoch. Do not include it in any other argument or in chat.'
 
 
@@ -1170,7 +1171,10 @@ class Agent:
         await self.unstack()  # nothing goes on being pressed while the user decides
         if epoch != self.epoch:
             raise Refused(REFRESH)
-        answer = sanitized(await self.request("approve", text=mask(question), **sanitized(preview)))
+        shown, safe = mask(question), sanitized(preview)
+        if shown != question or safe != preview:  # the action uses the real text, so the user must know that this is not all of it
+            shown = HIDDEN + shown
+        answer = sanitized(await self.request("approve", text=shown, **safe))
         if answer.get("rejected"):
             raise Refused("The user rejected this. Do not try it again; ask what they want instead.")
         text = answer.get("text", "")
@@ -1847,6 +1851,8 @@ class Agent:
                     raise Refused('No web search in focused-only mode.')
                 if not query or len(query) > 200:
                     raise Refused("Search with a few words, at most 200 characters.")
+                if mask(query) != query:
+                    raise Refused("Search without passwords, keys or other secrets.")
                 if self.mode != "never":
                     await self.ask_user(f"아래 내용으로 웹 검색하기. 진행할까?\n---\n{query}\n---")
         except Refused as e:

@@ -363,6 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard actions.safety.permission(current) == revision else { return captureFailed(current) }
                 if focused {
                     drawingWindow = nil; drawingFocus = nil
+                    guard !Self.isPrivate(front?.bundleIdentifier ?? "") else { return captureFailed(current) }
                     let seen = try actions.observe(task: current, revision: revision)
                     guard let path = actions.screen.targetPath, let pinned = actions.screen.targetFrame else { return captureFailed(current) }
                     frame = pinned

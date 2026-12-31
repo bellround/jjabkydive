@@ -142,6 +142,9 @@ def test_names():
     assert H.is_terminal("WindowsTerminal.exe") and H.is_terminal("Code.exe") and not H.is_terminal("chrome.exe")
     assert H.is_terminal("") and H.is_terminal("python.exe", "ConsoleWindowClass") and not H.is_terminal("chrome.exe", "Chrome_WidgetWin_1")
     assert H.is_private("1Password") and not H.is_private("Google Chrome")
+    from types import SimpleNamespace
+    vault = SimpleNamespace(focus_only=False, require_target=lambda: SimpleNamespace(name="1Password", exe="1Password.exe"))
+    assert H.SCOPE_ERROR in fails(H.Hands.capture, vault, None)
     assert H.key_code("a") == 0x41 and H.key_code("enter") == 13 and "Unknown" in fails(H.key_code, "가")
 
 

@@ -1518,6 +1518,8 @@ class Hands:
             raise Failure(SCOPE_ERROR)
         from PIL import Image, ImageGrab
         app = self.require_target()
+        if is_private(app.name + app.exe):
+            raise Failure(SCOPE_ERROR)
         left, top, right, bottom = frame(app.hwnd)
         if right - left < 2 or bottom - top < 2 or user32.IsIconic(app.hwnd):
             raise Failure("The window is not visible.")

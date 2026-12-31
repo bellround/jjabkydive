@@ -613,6 +613,15 @@ async def test_search_follows_the_approval_mode():
     assert not allowed(await s.agent.permit("WebSearch", {"query": "부산 날씨"}, None))
 
 
+async def test_hidden_parts_are_announced():
+    s = Swift("never")
+    assert (await s.agent.permit("WebSearch", {"query": "password=hunter2secret"}, None)).behavior == "deny"
+    s = Swift("every", [YES, YES])
+    await s.agent.ask_user("쓰기\n---\npassword=hunter2secret\n---", preview="password=hunter2secret")
+    await s.agent.ask_user("쓰기\n---\n안녕\n---", preview="안녕")
+    assert s.questions[0].startswith("주의:") and "hunter2" not in s.questions[0] and s.questions[1].startswith("쓰기")
+
+
 async def test_front_is_named():
     s = Swift("every", [YES, YES])
     await s.agent.act("open_app", {"app": "Notion", "front": True})
