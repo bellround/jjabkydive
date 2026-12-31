@@ -3,3 +3,4 @@ __pycache__/
 .build/
 build/
 .DS_Store
+.slim/deepwork/

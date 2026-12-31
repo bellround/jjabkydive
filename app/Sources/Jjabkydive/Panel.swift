@@ -1,3 +1,108 @@
+import Foundation
+
+enum GameWindowEntry {
+    enum Action: Equatable { case unavailable, busy, invoke }
+    static let menuTitle = "게임 창 선택"
+
+    static func action(askLocked: Bool, busy: Bool, confirmationOpen: Bool, ready: Bool) -> Action {
+        if busy || confirmationOpen { return .busy }
+        return !askLocked && ready ? .invoke : .unavailable
+    }
+
+    static func notice(askLocked: Bool) -> String {
+        let selection = "게임 창 선택은 아직 사용할 수 없어."
+        return askLocked ? selection + "\nAI 요청도 지금은 중단 중이야." : selection
+    }
+}
+
+/// A selection token is opaque; labels are display-only and never identity evidence.
+struct GameWindowConfirmation: Equatable {
+    enum Phase: Equatable { case waiting, checking, ready, stale, completed }
+    let token: String
+    let revision: UInt64
+    let captureName: String?
+    private(set) var targetName: String?
+    let captureAvailable: Bool
+    private(set) var targetAvailable: Bool
+    let pickerOneShot: Bool
+    private(set) var phase: Phase = .waiting
+    private(set) var attempt: UInt64 = 0
+
+    init(token: String, revision: UInt64, captureAvailable: Bool, captureName: String?,
+         targetAvailable: Bool, targetName: String?, pickerOneShot: Bool = true) {
+        self.token = token
+        self.revision = revision
+        self.captureAvailable = captureAvailable
+        self.captureName = captureAvailable ? Self.label(captureName) : nil
+        // The picker itself may be foreground: do not reuse a pre-return target.
+        self.targetAvailable = false
+        self.targetName = nil
+        self.pickerOneShot = pickerOneShot
+    }
+
+    private static func label(_ name: String?) -> String? {
+        guard let name else { return nil }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var canContinue: Bool { phase == .ready && !token.isEmpty && captureAvailable && targetAvailable }
+    var canCheck: Bool { (phase == .waiting || phase == .ready) && !token.isEmpty && captureAvailable && attempt < UInt64.max }
+    var captureLabel: String { captureAvailable ? (captureName ?? "이름 없음") : "선택한 창 없음" }
+    var targetLabel: String { targetAvailable ? (targetName ?? "이름 없음") : "현재 입력 대상 없음" }
+    var status: String {
+        if phase == .stale { return "선택이 바뀌었어. 이 확인을 취소해 줘." }
+        if !captureAvailable || token.isEmpty { return "선택한 캡처 창을 확인할 수 없어. 취소해 줘." }
+        if phase == .checking { return "현재 앞에 있는 입력 대상을 확인 중이야." }
+        if phase == .waiting { return "게임 창을 직접 맨 앞으로 가져온 뒤 ‘앞 창 확인’을 눌러 줘." }
+        return "선택한 캡처 창과 앞에 있는 입력 대상이 같은 게임 창인지 직접 확인해 줘. 이름이 같아도 같은 창이라는 뜻은 아니야."
+    }
+
+    var pickerWarning: String? {
+        pickerOneShot ? "창 선택은 앱 실행 중 한 번만 가능해. 취소해도 다시 선택할 수 없어." : nil
+    }
+
+    mutating func invalidate() { if phase != .completed { phase = .stale; targetAvailable = false; targetName = nil } }
+
+    mutating func check(token: String, revision: UInt64) -> UInt64? {
+        guard self.token == token, self.revision == revision, canCheck else { return nil }
+        attempt += 1
+        phase = .checking
+        targetAvailable = false
+        targetName = nil
+        return attempt
+    }
+
+    mutating func receiveForeground(token: String, revision: UInt64, attempt: UInt64,
+                                    available: Bool, name: String?) -> Bool {
+        guard self.token == token, self.revision == revision, self.attempt == attempt, phase == .checking else { return false }
+        targetAvailable = available
+        targetName = available ? Self.label(name) : nil
+        phase = available ? .ready : .waiting
+        return true
+    }
+
+    mutating func confirm(token: String, revision: UInt64) -> Bool {
+        guard self.token == token, self.revision == revision, canContinue else { return false }
+        phase = .completed
+        return true
+    }
+
+    mutating func cancel(token: String, revision: UInt64) -> Bool {
+        guard self.token == token, self.revision == revision, phase != .completed else { return false }
+        phase = .completed
+        return true
+    }
+}
+
+enum PanelPauseNotice {
+    static func text(askLocked: Bool) -> String {
+        if askLocked { return "재개할 수 없어. 중지해 줘.\n새 요청도 지금은 사용할 수 없어." }
+        return "재개할 수 없어. 중지한 뒤\n새 요청을 직접 시작해 줘."
+    }
+}
+
+#if !PANEL_STATE_REGRESSION
 import AppKit
 import SwiftUI
 
@@ -39,6 +144,49 @@ final class PanelModel: ObservableObject {
     var onListChange: () -> Void = {}
     var onDismiss: () -> Void = {}
     weak var input: InputView?
+    @Published private(set) var gameWindowConfirmation: GameWindowConfirmation? { didSet { onListChange() } }
+    private var gameWindowRevision: UInt64 = 0
+    var onGameWindowContinue: (String, UInt64) -> Void = { _, _ in }
+    var onGameWindowCancel: (String, UInt64) -> Void = { _, _ in }
+    var onGameWindowCheckForeground: (String, UInt64, UInt64) -> Void = { _, _, _ in }
+
+    /// The caller must invalidate synchronously when the selection or foreground changes,
+    /// and revalidate both at confirmation; this view cannot establish window identity.
+    func showGameWindowConfirmation(token: String, captureAvailable: Bool, captureName: String?,
+                                    targetAvailable: Bool, targetName: String?, pickerOneShot: Bool = true) -> UInt64? {
+        guard gameWindowRevision < UInt64.max, gameWindowConfirmation == nil else { return nil }
+        gameWindowRevision += 1
+        gameWindowConfirmation = GameWindowConfirmation(token: token, revision: gameWindowRevision,
+                                                         captureAvailable: captureAvailable, captureName: captureName,
+                                                         targetAvailable: targetAvailable, targetName: targetName, pickerOneShot: pickerOneShot)
+        return gameWindowRevision
+    }
+
+    func invalidateGameWindowConfirmation(token: String, revision: UInt64) {
+        guard gameWindowConfirmation?.token == token, gameWindowConfirmation?.revision == revision else { return }
+        gameWindowConfirmation?.invalidate()
+    }
+
+    func checkGameWindowForeground(token: String, revision: UInt64) {
+        guard var current = gameWindowConfirmation, let attempt = current.check(token: token, revision: revision) else { return }
+        gameWindowConfirmation = current
+        onGameWindowCheckForeground(token, revision, attempt)
+    }
+
+    func updateGameWindowForeground(token: String, revision: UInt64, attempt: UInt64, available: Bool, name: String?) {
+        guard var current = gameWindowConfirmation,
+              current.receiveForeground(token: token, revision: revision, attempt: attempt, available: available, name: name) else { return }
+        gameWindowConfirmation = current
+    }
+
+    func finishGameWindowConfirmation(token: String, revision: UInt64, confirmed: Bool) {
+        guard var current = gameWindowConfirmation else { return }
+        let accepted = confirmed ? current.confirm(token: token, revision: revision) : current.cancel(token: token, revision: revision)
+        guard accepted else { return }
+        gameWindowConfirmation = current
+        if confirmed { onGameWindowContinue(token, revision) } else { onGameWindowCancel(token, revision) }
+        if gameWindowConfirmation?.revision == revision { gameWindowConfirmation = nil }
+    }
 
     func showSuggestions(_ items: [(name: String, text: String)], pickFirst: Bool, heading: String? = nil) {
         guard job == nil, !dismissedSuggestions else { return }
@@ -254,7 +402,11 @@ final class Panels {
     init() {
         bar.fill(CommandView(model: model) { [bar] in bar.grow(to: $0) })
         box.installAnswer(model) { [box] in box.grow(to: $0) }
-        model.onListChange = { [weak self] in self?.updateMouseHandling() }
+        model.onListChange = { [weak self] in
+            guard let self else { return }
+            self.updateMouseHandling()
+            if self.model.gameWindowConfirmation != nil { self.showBox() }
+        }
         bar.onMove = { [weak self] in self?.placeBox() }
         bar.willLoseKey = { [model] in model.input?.savePosition() }
         bar.onGainKey = { [model] in model.input?.restorePosition() }
@@ -364,7 +516,7 @@ final class Panels {
     }
 
     private func updateMouseHandling() {
-        let ignoreChat = passThrough && model.rows.isEmpty
+        let ignoreChat = passThrough && model.rows.isEmpty && model.gameWindowConfirmation == nil
         bar.ignoresMouseEvents = ignoreChat
         history.ignoresMouseEvents = passThrough
         box.ignoresMouseEvents = ignoreChat
@@ -387,6 +539,7 @@ final class Panels {
     /// Shows the box long enough to read, then lets it fade. Waits while the pointer rests on it.
     func linger(_ seconds: TimeInterval? = nil, refreshBackdrop: Bool = true) {
         showBox(refreshBackdrop: refreshBackdrop)
+        guard model.gameWindowConfirmation == nil else { return }
         hideTimer = .scheduledTimer(withTimeInterval: seconds ?? Self.readingTime(model.answer), repeats: false) { [weak self] _ in
             guard let self else { return }
             self.box.frame.contains(NSEvent.mouseLocation) ? self.linger(2) : self.hideBox()
@@ -394,6 +547,7 @@ final class Panels {
     }
 
     func hideBox(immediately: Bool = false) {
+        if model.gameWindowConfirmation != nil { return }
         if !model.rows.isEmpty { model.commands = "" }
         hideTimer?.invalidate()
         hideTimer = nil
@@ -433,7 +587,7 @@ struct CommandView: View {
 
     private var progress: String {
         guard let job = model.job else { return "" }
-        if job.paused { return TaskUI.pauseNotice }
+        if job.paused { return PanelPauseNotice.text(askLocked: TaskUI.askLocked) }
         return job.progressLabel
     }
 
@@ -448,7 +602,8 @@ struct CommandView: View {
             if !progress.isEmpty {
                 Label(progress, systemImage: model.job?.paused == true ? "pause.circle.fill" : "circle.dotted")
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .lineLimit(1).frame(height: 16).help(progress)
+                    .lineLimit(model.job?.paused == true ? 2 : 1)
+                    .frame(height: model.job?.paused == true ? 32 : 16, alignment: .leading).help(progress)
             }
             HStack(spacing: 8) {
                 if let job = model.job {
@@ -458,6 +613,8 @@ struct CommandView: View {
                         Button("일시 정지") { model.onPause(job.id) }
                     }
                     Button("중지", role: .destructive) { model.onStop(job.id) }
+                        .accessibilityLabel("작업 중지")
+                        .help("현재 작업을 중지해.")
                 } else {
                     Toggle(TaskUI.askLocked ? "포커스 영역만 읽기" : "이 영역만 읽기", isOn: $model.focusOnly).toggleStyle(.checkbox)
                         .disabled(TaskUI.askLocked)
@@ -466,18 +623,18 @@ struct CommandView: View {
                     Text(TaskUI.askLocked ? RequestLabels.locked : (model.focusOnly ? "포커스 영역 · 사진 제외" : "현재 창")).foregroundStyle(.secondary)
                 }
             }
-            .font(.system(size: 12, weight: .medium)).controlSize(.small).frame(height: 24).focusable(false)
+            .font(.system(size: 12, weight: .medium)).controlSize(.small).frame(height: 24)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 18)
         .modifier(Paper(radius: 26))
-        .onChange(of: inputHeight + (progress.isEmpty ? 68 : 92), initial: true) { _, height in onHeight(height) }
+        .onChange(of: inputHeight + (progress.isEmpty ? 68 : model.job?.paused == true ? 108 : 92), initial: true) { _, height in onHeight(height) }
     }
 }
 
 extension SoftPanel {
     func installAnswer(_ model: PanelModel, onHeight: @escaping (CGFloat) -> Void) {
-        canDrag = { [model] _ in model.rows.isEmpty && !model.asking }
+        canDrag = { [model] _ in model.rows.isEmpty && !model.asking && model.gameWindowConfirmation == nil }
         acceptsMouseMovedEvents = true
         fill(AnswerView(model: model, maxHeight: { [weak self] in self?.maxHeight ?? 480 }, onHeight: onHeight))
     }
@@ -563,13 +720,20 @@ struct AnswerView: View {
     @State private var overflows = false
     @State private var hovered: String?
 
-    private var fromTop: Bool { model.finished || model.asking || !model.commands.isEmpty }
+    private var fromTop: Bool { model.finished || model.asking || !model.commands.isEmpty || model.gameWindowConfirmation != nil }
     private var text: String { model.commands.isEmpty ? model.answer : model.commands }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
+                    if let confirmation = model.gameWindowConfirmation {
+                        GameWindowConfirmationCard(confirmation: confirmation, check: {
+                            model.checkGameWindowForeground(token: confirmation.token, revision: confirmation.revision)
+                        }) { confirmed in
+                            model.finishGameWindowConfirmation(token: confirmation.token, revision: confirmation.revision, confirmed: confirmed)
+                        }
+                    }
                     if let job = model.job {
                         if let id = job.approval {
                             if !job.target.isEmpty { Text("대상 · " + job.target).font(.headline).fixedSize(horizontal: false, vertical: true) }
@@ -652,6 +816,50 @@ struct AnswerView: View {
                 NSPasteboard.general.setString(model.answer, forType: .string)
             }
         }
+    }
+}
+
+private struct GameWindowConfirmationCard: View {
+    let confirmation: GameWindowConfirmation
+    let check: () -> Void
+    let finish: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("게임 창 확인").font(.system(size: 14, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 6) {
+                target("선택한 캡처 창", confirmation.captureLabel)
+                target("현재 앞에 있는 입력 대상", confirmation.targetLabel)
+            }
+            Text(confirmation.status).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+            if let warning = confirmation.pickerWarning {
+                Text(warning).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Button("취소") { finish(false) }.help("창 확인을 취소해.")
+                if confirmation.phase == .waiting || confirmation.phase == .checking || confirmation.phase == .ready {
+                    Button(confirmation.phase == .checking ? "확인 중" : "앞 창 확인") { check() }
+                        .disabled(!confirmation.canCheck)
+                        .help("게임 창을 직접 맨 앞으로 가져온 뒤 눌러 줘.")
+                }
+                Button("같은 게임 창이야 · 계속") { finish(true) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!confirmation.canContinue)
+                    .help(confirmation.canContinue ? "같은 게임 창인지 확인한 뒤 계속해." : "창과 입력 대상을 다시 확인해 줘.")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.primary.opacity(0.09), in: .rect(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
+    }
+
+    private func target(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            Text(verbatim: value).font(.system(size: 13)).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -825,3 +1033,4 @@ final class InputView: NSTextView {
         return true
     }
 }
+#endif

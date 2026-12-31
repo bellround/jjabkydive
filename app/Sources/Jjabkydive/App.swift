@@ -1,9 +1,151 @@
+import Foundation
+
+/// Main-owned retention for independently completing result attempts. No lock is
+/// held while starting or cancelling: either operation may call back inline.
+final class GameResultAttemptRegistry<Coordinator: AnyObject> {
+    private struct Entry {
+        let generation: UInt64
+        let coordinator: Coordinator
+        let cancel: (Coordinator) -> Void
+    }
+    private var entries: [UUID: Entry] = [:]
+
+    func start(id: UUID, generation: UInt64, coordinator: Coordinator,
+               cancel: @escaping (Coordinator) -> Void, start: (Coordinator) -> Void) {
+        precondition(Thread.isMainThread && entries[id] == nil)
+        entries[id] = Entry(generation: generation, coordinator: coordinator, cancel: cancel)
+        start(coordinator)
+    }
+
+    func remove(id: UUID, coordinator: Coordinator) {
+        precondition(Thread.isMainThread)
+        guard entries[id]?.coordinator === coordinator else { return }
+        entries.removeValue(forKey: id)
+    }
+
+    func cancelAll(generation: UInt64? = nil) {
+        precondition(Thread.isMainThread)
+        let ids = entries.compactMap { generation == nil || $0.value.generation == generation ? $0.key : nil }
+        let detached = ids.compactMap { entries.removeValue(forKey: $0) }
+        detached.forEach { $0.cancel($0.coordinator) }
+    }
+}
+
+/// Immutable authority captured before an input is queued.
+struct AdmittedGameTarget {
+    let epoch: Int
+    let pid: pid_t
+
+    static func capture(revision: Int, permission: () -> Int?, epoch: () -> Int, target: () -> pid_t?) -> Self? {
+        guard permission() == revision else { return nil }
+        let observedEpoch = epoch()
+        guard let pid = target(), pid > 0, epoch() == observedEpoch, permission() == revision else { return nil }
+        return Self(epoch: observedEpoch, pid: pid)
+    }
+
+    func run<T>(_ body: (Int, pid_t) -> T) -> T { body(epoch, pid) }
+}
+
+/// Advisory only: this rejects known invalidations, not missed OS notifications.
+struct GameFocusHandoff<Stamp> {
+    let stamp: Stamp
+    let current: (Stamp) -> Bool
+    init?(stamp: Stamp?, current: @escaping (Stamp) -> Bool) {
+        guard let stamp, current(stamp) else { return nil }
+        self.stamp = stamp
+        self.current = current
+    }
+    func isCurrent() -> Bool { current(stamp) }
+}
+
+/// One process-local attempt. Tokens are correlation only, never window identity.
+struct GameSelectionState {
+    enum Phase: Equatable { case ready, picking, confirming, checking, candidate, validating, confirmed, stale, finished }
+    private(set) var phase: Phase = .ready
+    private(set) var token: String?
+    private(set) var task: Int?
+    private(set) var revision: UInt64?
+    private(set) var attempt: UInt64 = 0
+    private(set) var invalidationStamp: UInt64 = 0
+
+    mutating func begin(token: String, task: Int, present: (String) -> Void) -> Bool {
+        guard phase == .ready, !token.isEmpty else { return false }
+        self.token = token; self.task = task; phase = .picking
+        present(token)
+        return true
+    }
+    mutating func selected(token: String, task: Int) -> Bool {
+        guard phase == .picking, self.token == token, self.task == task else { return false }
+        phase = .confirming
+        return true
+    }
+    mutating func bindRevision(_ revision: UInt64, token: String) -> Bool {
+        guard phase == .confirming, self.token == token, self.revision == nil else { return false }
+        self.revision = revision
+        return true
+    }
+    mutating func check(token: String, revision: UInt64, attempt: UInt64, task: Int) -> Bool {
+        guard (phase == .confirming || phase == .candidate), self.token == token,
+              self.revision == revision, self.task == task, self.attempt < UInt64.max,
+              attempt == self.attempt + 1 else { return false }
+        self.attempt = attempt; phase = .checking
+        return true
+    }
+    mutating func acquired(token: String, revision: UInt64, attempt: UInt64, task: Int, success: Bool) -> Bool {
+        guard phase == .checking, self.token == token, self.revision == revision,
+              self.attempt == attempt, self.task == task else { return false }
+        phase = success ? .candidate : .confirming
+        return true
+    }
+    mutating func confirm(token: String, revision: UInt64, task: Int) -> Bool {
+        guard phase == .candidate, self.token == token, self.revision == revision, self.task == task else { return false }
+        phase = .validating
+        return true
+    }
+    /// Matching stamps reject observed focus changes, but notifications can be
+    /// delayed or missed. Revalidate the retained window before every effect;
+    /// nil means the observer is unavailable.
+    mutating func validated(token: String, revision: UInt64, attempt: UInt64, task: Int, success: Bool,
+                            stamp: UInt64, focusStampAtValidation: UInt64?, focusStampAtInstall: UInt64?,
+                            deadline: UInt64, now: UInt64) -> Bool {
+        guard phase == .validating, self.token == token, self.revision == revision,
+              self.attempt == attempt, self.task == task else { return false }
+        let proven = success && invalidationStamp != UInt64.max && stamp == invalidationStamp && now < deadline
+            && focusStampAtValidation != nil && focusStampAtValidation == focusStampAtInstall
+        phase = proven ? .confirmed : .finished
+        return true
+    }
+    mutating func cancel(token: String, revision: UInt64) -> Bool {
+        guard self.revision == revision else { return false }
+        return finish(token: token)
+    }
+    mutating func finish(token: String) -> Bool {
+        guard self.token == token, phase != .ready, phase != .finished, phase != .confirmed else { return false }
+        invalidationStamp = invalidationStamp == UInt64.max ? UInt64.max : invalidationStamp + 1
+        phase = .finished
+        return true
+    }
+    mutating func invalidate() {
+        invalidationStamp = invalidationStamp == UInt64.max ? UInt64.max : invalidationStamp + 1
+        switch phase {
+        case .picking: phase = .finished
+        case .confirming, .checking, .candidate, .validating: phase = .stale
+        case .confirmed: phase = .finished
+        default: break
+        }
+    }
+}
+
+#if !GAME_SELECTION_FIXTURE
 import AppKit
 import Carbon.HIToolbox
 import EventKit
 import ServiceManagement
+import ScreenCaptureKit
 
+#if !GUARDED_LOOK_FIXTURE
 @main
+#endif
 enum Main {
     static let isMathbong = Bundle.main.bundleIdentifier == "local.jjabkydive.mathbong"
     static let appName = isMathbong ? "Jjabkydive-Mathbong" : "Jjabkydive"
@@ -70,11 +212,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shortcutHandlerReady = false
     private var drawKeyRef: EventHotKeyRef?
     private var task = 0, busy = false
-    private var pendingRequest: String?
+    private let resultAuthorities = ResultAuthorityLifecycle()
+    private let gameResultAttempts = GameResultAttemptRegistry<GameResultCoordinator>()
+    // Future result routing must supply a fresh attempt ID and remove that
+    // exact coordinator from its completion, including inline completions.
+    private func startGameResultAttempt(_ coordinator: GameResultCoordinator, id: UUID,
+                                        generation: UInt64, timeout: UInt64) {
+        gameResultAttempts.start(id: id, generation: generation, coordinator: coordinator,
+                                 cancel: { $0.cancel() }) { _ = $0.start(timeout: timeout) }
+    }
+    private func removeGameResultAttempt(_ coordinator: GameResultCoordinator, id: UUID) {
+        gameResultAttempts.remove(id: id, coordinator: coordinator)
+    }
+    private lazy var looks = LookAttemptCoordinator { [weak self] binding, exposure in
+        guard let self else { return }
+        // A stale attempt may close its own channel, never its successor task.
+        guard self.busy, self.task == binding.task, let job = self.view.job,
+              ObjectIdentifier(job.submission) == binding.job, self.ask?.generation == binding.generation else { return }
+        let result = self.finish(stopIfCommitted: true, initialExposure: exposure)
+        self.show(result.terminal.render("화면 확인을 중단했어."))
+    }
+    private typealias Ask = AskLifecycle<ChildAskTransport.Request>
+    private var ask: Ask?
+    private var originalAskScope: OriginalAXScope?
+    private var editorRevision = 0
+    private var editorText = ""
+    private var clearedEditorText: String?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var terminating = false
     private var approval: Int? { view.job?.approval }
     private var usage = ""
     private var menuWanted = false  // opened when the task is over, so nothing Claude still does can land in it
     private var answering = false  // the box holds Claude's text and it is still growing
+
+    /// Reserved for a future user-invoked picker flow; the incomplete capture path remains gated below.
+    var onGameWindowSelectionRequested: (() -> Void)?
+    private static let gameWindowSelectionReady = false
+    private var gameSelection = GameSelectionState()
+    private var gamePicker: WindowPicker?
+    private var selectedGameFilter: SCContentFilter?
+    private var gameConfirmationRevision: UInt64?
+    private typealias LiveCandidate = GameInputCandidate<LiveGameCandidateProbe>
+    private var gameCandidate: LiveCandidate?
+    private var gameFocusMonitor: GameFocusMonitor?
+    private var gameFocusHandoff: GameFocusHandoff<GameFocusMonitor.Stamp>?
+    private var gameFocusTimer: Timer?
+    // Selection evidence only, never an authorization or task binding.
+    private var confirmedGamePair: (filter: SCContentFilter, candidate: LiveCandidate, stamp: UInt64)?
 
     private static let modes = [("never", "묻지 않기"), ("once", "위험한 작업만 한 번"), ("risky", "위험한 동작마다"), ("every", "모든 동작마다")]
     private static let models = Main.isMathbong ? MathbongModels.ids.map { ($0, $0) }
@@ -105,6 +289,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         view.onSend = { [weak self] in self?.send($0) }
         view.onAskLocked = { [weak self] in self?.showAskLock() }
+        onGameWindowSelectionRequested = { [weak self] in self?.beginGameWindowSelection() }
+        view.onGameWindowContinue = { [weak self] token, revision in self?.confirmGameWindowSelection(token, revision: revision) }
+        view.onGameWindowCancel = { [weak self] token, revision in self?.cancelGameWindowSelection(token, revision: revision) }
+        view.onGameWindowCheckForeground = { [weak self] token, revision, attempt in
+            self?.checkGameWindowForeground(token, revision: revision, attempt: attempt)
+        }
         view.onDraft = { [weak self] in self?.draftChanged($0) }
         view.onPause = { [weak self] in self?.pause($0) }
         view.onStop = { [weak self] in self?.stop($0) }
@@ -124,13 +314,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         record.reload()
         record.entries.compactMap(\.recall).forEach { view.remember($0) }
         watchOutsideClicks()
+        watchAskWorkspace()
         bridge.onMessage = { [weak self] in self?.receive($0) }
+        bridge.onRetireGeneration = { [weak self] generation in
+            self?.resultAuthorities.retire(generation: generation)
+            self?.gameResultAttempts.cancelAll(generation: generation)
+        }
         bridge.onExit = { [weak self] in
             guard let self, self.busy, self.view.job?.sent == true else { return }
             guard self.view.job?.allowsAutomaticFinish == true else { return }
-            let job = self.view.job
-            self.finish()
-            self.show("\(Main.assistantName) 연결이 끊겼어.\n" + (job?.outcome ?? "결과 미확인"))
+            let result = self.finish()
+            self.show(result.terminal.render("\(Main.assistantName) 연결이 끊겼어.\n" + result.terminal.evidence))
         }
         actions.releaseFocus = { [panels] in panels.releaseKey() }
         actions.passThrough = { [panels] in panels.passThrough = $0 }
@@ -138,7 +332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.chatCovers = { [panels] in panels.contains(CGPoint(x: $0.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - $0.y)) }
         actions.chatHasDraft = { [panels] in panels.model.hasDraft }
         actions.mark = { [weak self] in
-            guard let self, self.busy, self.approval == nil, self.view.job?.paused == false else { return }
+            guard let self, self.busy, self.view.job?.sent == true, self.approval == nil,
+                  self.view.job?.paused == false, self.actions.safety.permission(self.task) != nil else { return }
             self.marks.add($0, label: $1)
         }
         actions.tapWorks = { [weak self] in self?.startTap() ?? false }
@@ -175,14 +370,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !UserDefaults.standard.bool(forKey: "loginAsked") { setLogin(true) }
     }
 
-    func applicationWillTerminate(_ note: Notification) {
-        clickMonitors.forEach { NSEvent.removeMonitor($0) }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        invalidateGameWindowSelection()
+        resultAuthorities.invalidateCurrent()
+        gameResultAttempts.cancelAll()
+        revokeLookTickets()
+        _ = retireAsk()
+        originalAskScope = nil
+        view.job?.submission.close()
         actions.safety.block()
-        // Not longer than this: an action in the queue may itself be waiting for the main thread.
-        let returned = DispatchSemaphore(value: 0)
-        Actions.queue.async { [actions] in actions.returnClipboard(); returned.signal() }
-        _ = returned.wait(timeout: .now() + 0.6)
+        busy = false
         bridge.quit()
+        // Let already-queued clipboard cleanup complete, without blocking
+        // AppKit while the worker itself might need the main thread.
+        var replied = false
+        func reply() {
+            guard !replied else { return }
+            replied = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        Actions.queue.async { [actions] in
+            actions.returnClipboard()
+            DispatchQueue.main.async { reply() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { reply() }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        clickMonitors.forEach { NSEvent.removeMonitor($0) }
     }
 
     private func askPermissions() {
@@ -311,7 +530,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func send(_ text: String) {
-        guard !busy, view.job == nil, !view.hasDraft else { return }
+        let cleared = clearedEditorText
+        clearedEditorText = nil
+        guard !terminating, !busy, view.job == nil, !view.hasDraft else { return }
         switch DraftRoute.classify(text, commands: Self.commands.map(\.name)) {
         case .locked: showAskLock(); return
         case .local, .help: _ = runCommand(text); return
@@ -325,126 +546,263 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let focused = view.focusOnly
         let strokes = focused ? [] : drawing.strokes
         stopDrawing()
-        view.remember(HistoryText.sanitized(text))  // redact the recall copy only
+        resultAuthorities.invalidateCurrent()
+        gameResultAttempts.cancelAll()
+        _ = retireAsk()
         actions.safety.block()  // the old task must not act any more, whatever Python does
+        invalidateGameWindowSelection()
         task += 1
         menuWanted = false
         let front = NSWorkspace.shared.frontmostApplication
         busy = true
         let current = task, mode = mode, fields = modelFields
         let initial = TaskUI(id: current, focused: focused)
-        pendingRequest = text
+        let original = cleared.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).utf8.elementsEqual(text.utf8) ? $0 : nil } ?? text
+        let pending = Ask(task: current, original: original, editorRevision: editorRevision)
+        ask = pending
         view.job = initial
         if !panels.bar.isVisible { panels.bar.orderFrontRegardless() }
         actions.safety.prepare()
         actions.safety.target = front?.processIdentifier
         actions.safety.begin(current)
         work(focused ? "포커스 영역 확인 중" : "현재 창 확인 중")
-        guard !view.hasDraft, let revision = actions.safety.permission(current) else { stop(current); return }
+        guard !view.hasDraft, let initialTarget = liveAskTarget(current) else { captureFailed(pending); return }
         Actions.queue.async { [self] in
-            guard actions.safety.permission(current) == revision else { return captureFailed(current) }
-            actions.screen.target = front
+            let revision = initialTarget.revision
+            let drawnOn = Drawing.areas(strokes).map(Self.window(under:))
+            let target = drawnOn.first.flatMap { $0 }.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? front
+            guard liveAskTarget(current) == initialTarget, let target, !target.isTerminated else { return captureFailed(pending) }
+            let pid = target.processIdentifier
+            let binding: Ask.Target
+            if !strokes.isEmpty, target != front {
+                guard let retargeted = DispatchQueue.main.sync(execute: { () -> Ask.Target? in
+                    guard self.isCurrentAsk(pending), pending.canRetarget, !self.view.hasDraft,
+                          self.liveAskTarget(current) == initialTarget else { return nil }
+                    // This intentional retarget is before any staging. Never
+                    // migrate an existing transaction to a different target.
+                    guard self.actions.safety.retarget(pid, current), let binding = self.liveAskTarget(current),
+                          binding.pid == pid, binding.revision == revision, target.activate() else { return nil }
+                    return binding
+                }) else { return captureFailed(pending) }
+                binding = retargeted
+            } else { binding = initialTarget }
+            guard liveAskTarget(pending.task) == binding else { return captureFailed(pending) }
+            actions.screen.target = target
             var state = initial
             let frame: CGRect?, message: [String: Any]?
-            let drawingWindow: AXUIElement?, drawingFocus: AXUIElement?
+            let capturedWindow: AXUIElement?, capturedFocus: AXUIElement?
+            var originalScope: OriginalAXScope?
             do {
                 let game = fields["model"] == "game"
-                try actions.beginTask(current, focusOnly: focused, game: game && strokes.isEmpty)
-                guard actions.safety.permission(current) == revision else { return captureFailed(current) }
+                try actions.beginTask(current, focusOnly: focused, game: game)
+                guard liveAskTarget(current) == binding else { return captureFailed(pending) }
+                capturedWindow = Self.focusedWindow(pid)
+                capturedFocus = AXUIElement.app(pid).child(kAXFocusedUIElementAttribute)
                 if focused {
-                    drawingWindow = nil; drawingFocus = nil
-                    let seen = try actions.observe(task: current, revision: revision)
-                    guard let path = actions.screen.targetPath, let pinned = actions.screen.targetFrame else { return captureFailed(current) }
+                    guard capturedWindow != nil, capturedFocus != nil else { return captureFailed(pending) }
+                    let seen = try actions.observeInitial(task: current, revision: revision)
+                    originalScope = seen.originalScope
+                    guard let path = actions.screen.targetPath, let pinned = actions.screen.targetFrame else { return captureFailed(pending) }
                     frame = pinned
                     state.path = path
                     message = state.ask(text, mode: mode, fields: fields, screen: seen.text, capture: seen.capture?.ipc)
                 } else {
-                    let drawnOn = Drawing.areas(strokes).map(Self.window(under:))
-                    let target = drawnOn.first.flatMap { $0 }.flatMap { NSRunningApplication(processIdentifier: $0.pid) } ?? front
-                    if !strokes.isEmpty {
-                        guard let target, DispatchQueue.main.sync(execute: { [self] in
-                            guard current == self.task, self.busy, !self.view.hasDraft, self.actions.safety.permission(current) == revision,
-                                  self.actions.safety.retarget(target.processIdentifier, current) else { return false }
-                            return target == front || target.activate()
-                        }) else { return captureFailed(current) }
-                        actions.screen.target = target
-                        try actions.beginTask(current, focusOnly: false, game: game)
+                    if let drawn = drawnOn.first ?? nil {
+                        // Do not raise a window from the worker: a slow AX
+                        // selection could outlive Stop and affect the next task.
+                        guard drawn.pid == pid, let bounds = capturedWindow?.frame,
+                              abs(bounds.minX - drawn.frame.minX) < 2, abs(bounds.minY - drawn.frame.minY) < 2,
+                              abs(bounds.width - drawn.frame.width) < 2, abs(bounds.height - drawn.frame.height) < 2 else { return captureFailed(pending) }
                     }
                     let area = strokes.isEmpty ? nil : circled(strokes, on: drawnOn, task: current, revision: revision)
-                    let window = try? actions.screen.window()
-                    drawingWindow = strokes.isEmpty ? nil : window
-                    drawingFocus = strokes.isEmpty ? nil : target.flatMap { AXUIElement.app($0.processIdentifier).child(kAXFocusedUIElementAttribute) }
-                    frame = window?.frame
-                    let title = window?.label ?? "", app = target?.localizedName ?? ""
+                    frame = capturedWindow?.frame
+                    let title = capturedWindow?.label ?? "", app = target.localizedName ?? ""
                     state.path = [app, title].filter { !$0.isEmpty }.joined(separator: " › ")
                     if state.path.isEmpty { state.path = "창 미확인" }
-                    let seen = area == nil && !Self.isPrivate(target?.bundleIdentifier ?? "") ? try? actions.observe(task: current, revision: revision) : nil
+                    let seen = area == nil && !Self.isPrivate(target.bundleIdentifier ?? "") ? try? actions.observeInitial(task: current, revision: revision) : nil
+                    originalScope = seen?.originalScope
                     message = state.ask(text, mode: mode, fields: fields, screen: seen?.text, capture: seen?.capture?.ipc,
                                         app: app, window: title, circled: area)
                 }
-            } catch { return captureFailed(current) }
-            guard let message else { return captureFailed(current) }
-            let path = state.path
+            } catch { return captureFailed(pending) }
+            guard let message, liveAskTarget(current) == binding else { return captureFailed(pending) }
+            let capture = AskCapture(message: message, path: state.path, frame: frame, window: capturedWindow, focus: capturedFocus, scope: originalScope)
             DispatchQueue.main.async { [self] in
-                guard current == task, busy else { return }
-                guard !view.hasDraft, actions.safety.permission(current) == revision else { return captureFailed(current) }
-                let expectedTarget = actions.safety.target
-                do {
-                    try bridge.prepareAsk { [weak self] generation, _ in
-                        guard let self, current == self.task, self.busy else { return }
-                        let capture = message["capture"] as? [String: Any]
-                        let captureID = capture?["id"] as? String
-                        let screenValid = message["screen"] == nil || (captureID.map {
-                            self.actions.validateSnapshot($0, task: current, revision: revision)
-                        } ?? false)
-                        let drawingValid: Bool
-                        if message["circled"] != nil, let pid = expectedTarget, let drawingWindow {
-                            let app = AXUIElement.app(pid)
-                            drawingValid = self.actions.safety.target == pid && Self.focusedWindow(pid) == drawingWindow
-                                && app.child(kAXFocusedUIElementAttribute) == drawingFocus
-                                && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-                        } else { drawingValid = message["circled"] == nil }
-                        let captureValid = screenValid && drawingValid
-                        let check = PendingAskGuard(task: current, revision: revision, generation: generation, target: expectedTarget)
-                        guard check.permits(task: self.task, revision: self.actions.safety.permission(current),
-                                            generation: generation, target: self.actions.safety.target,
-                                            busy: self.busy, paused: self.view.job?.paused != false,
-                                            sent: self.view.job?.sent != false, draft: self.view.hasDraft,
-                                            captureValid: captureValid, connected: self.bridge.isCurrent(generation)) else {
-                            self.captureFailed(current)
-                            return
-                        }
-                        // Snapshot validation can take time. Recheck all mutable
-                        // task state after it and immediately before the write.
-                        guard self.actions.safety.permission(current) == revision, self.actions.safety.target == expectedTarget,
-                              self.view.job?.paused == false, self.view.job?.sent == false, !self.view.hasDraft,
-                              self.bridge.isCurrent(generation),
-                              captureID.map({ self.actions.validateSnapshot($0, task: current, revision: revision) }) ?? (message["screen"] == nil),
-                              self.actions.safety.permission(current) == revision, self.actions.safety.target == expectedTarget,
-                              self.task == current, self.busy, self.view.job?.paused == false, self.view.job?.sent == false,
-                              !self.view.hasDraft, self.bridge.isCurrent(generation) else { self.captureFailed(current); return }
-                        do {
-                            try self.bridge.sendPrepared(message, generation: generation)
-                            self.view.job?.path = focused ? path.replacingOccurrences(of: "Focus / ", with: "포커스 › ") : path
-                            if let frame { self.marks.highlight(frame) }
-                            self.view.job?.sent = true
-                            self.pendingRequest = nil
-                            self.work("생각 중")
-                        } catch { self.captureFailed(current) }
-                    }
-                } catch { captureFailed(current) }
+                prepareAsk(pending, target: binding, capture: capture)
             }
         }
     }
 
-    private func captureFailed(_ current: Int) {
-        DispatchQueue.main.async { [self] in
-            guard current == task, busy, view.job?.sent == false, view.job?.paused == false else { return }
-            let request = pendingRequest
-            finish()
-            show("대상을 확인하지 못해 요청과 화면을 보내지 않았어. 읽을 영역에 포커스를 두고 다시 요청해줘."
-                 + (request.map { "\n보내지 않은 요청:\n" + $0 } ?? ""))
+    private struct AskCapture {
+        let message: [String: Any]
+        let path: String
+        let frame: CGRect?
+        let window: AXUIElement?, focus: AXUIElement?
+        let scope: OriginalAXScope?
+    }
+
+    private func isCurrentAsk(_ pending: Ask) -> Bool {
+        ask === pending && busy && task == pending.task && view.job?.id == pending.task
+    }
+
+    /// Cheap Safety reads only; usable on the action queue or on main.
+    private func liveAskTarget(_ task: Int) -> Ask.Target? {
+        let epoch = actions.safety.keyboardTargetEpoch
+        guard let revision = actions.safety.permission(task), let pid = actions.safety.target,
+              actions.safety.keyboardTargetEpoch == epoch, actions.safety.permission(task) == revision else { return nil }
+        return Ask.Target(revision: revision, epoch: epoch, pid: pid)
+    }
+
+    private func eligibleAskTarget(_ pending: Ask) -> Ask.Target? {
+        guard isCurrentAsk(pending), view.job?.paused == false, view.job?.sent == false, !view.hasDraft,
+              let live = liveAskTarget(pending.task), Actions.frontmost() == live.pid else { return nil }
+        return live
+    }
+
+    private func prepareAsk(_ pending: Ask, target: Ask.Target, capture: AskCapture) {
+        guard isCurrentAsk(pending) else { return }
+        guard eligibleAskTarget(pending) == target, pending.prepare(target) else { return failAsk(pending) }
+        do {
+            try bridge.prepareAsk { [weak self, weak pending] generation, _ in
+                guard let self, let pending, self.isCurrentAsk(pending) else { return }
+                guard self.eligibleAskTarget(pending) == target, self.bridge.isCurrent(generation) else { return self.failAsk(pending) }
+                do {
+                    let request = try self.bridge.submitPreparedAsk(task: pending.task, generation: generation) { [weak self, weak pending] request, event in
+                        // Always defer: even an inline transport callback must not
+                        // outrun installation of the exact request on the task.
+                        DispatchQueue.main.async { [weak self, weak pending] in
+                            guard let self, let pending else { return }
+                            self.askEvent(event, request: request, pending: pending, capture: capture)
+                        }
+                    }
+                    guard pending.stage(request, task: request.task, generation: request.generation, expected: generation) else {
+                        request.revoke(stopIfCommitted: true)
+                        return self.failAsk(pending)
+                    }
+                } catch { self.failAsk(pending) }
+            }
+        } catch { failAsk(pending) }
+    }
+
+    private func askEvent(_ event: ChildAskTransport.Event, request: ChildAskTransport.Request, pending: Ask, capture: AskCapture) {
+        guard isCurrentAsk(pending), pending.matches(request, task: request.task, generation: request.generation) else { return }
+        switch event {
+        case .ready:
+            guard let target = pending.target, eligibleAskTarget(pending) == target,
+                  bridge.isCurrent(request.generation), pending.ready(request) else { return failAsk(pending) }
+            let current = pending.task
+            Actions.queue.async { [self] in
+                let valid = validateAskCapture(capture, task: current, target: target)
+                DispatchQueue.main.async { [self] in
+                    guard isCurrentAsk(pending), pending.matches(request, task: request.task, generation: request.generation) else { return }
+                    guard bridge.isCurrent(request.generation),
+                          pending.publish(request, live: eligibleAskTarget(pending), captureValid: valid) else { return failAsk(pending) }
+                    do {
+                        _ = try request.publishPayload(capture.message, validation: askValidation(capture, task: current, target: target),
+                                                       until: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+                    } catch { failAsk(pending) }
+                }
+            }
+        case .payloadPublished:
+            guard let target = pending.target, bridge.isCurrent(request.generation),
+                  pending.payloadPublished(request, live: eligibleAskTarget(pending)) else { return failAsk(pending) }
+            do {
+                try request.requestCommit(validation: askValidation(capture, task: pending.task, target: target),
+                                          until: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+            } catch { failAsk(pending) }
+        case .accepted:
+            guard var job = view.job, pending.accept(request, live: eligibleAskTarget(pending), job: &job) else { return failAsk(pending) }
+            resultAuthorities.accept(task: pending.task, uiEpoch: job.epoch, generation: request.generation)
+            if !bridge.isCurrent(request.generation) { resultAuthorities.retire(generation: request.generation) }
+            // A complete ACK can arrive just before EOF; Bridge still delivers
+            // it from the exact generation even if its writer is already closed.
+            job.path = job.focused ? capture.path.replacingOccurrences(of: "Focus / ", with: "포커스 › ") : capture.path
+            originalAskScope = capture.scope
+            view.job = job
+            view.remember(HistoryText.sanitized(capture.message["text"] as? String ?? pending.original))
+            if let frame = capture.frame { marks.highlight(frame) }
+            work("생각 중")
+        case .failed:
+            failAsk(pending)  // The synchronous revoke result, not a write callback, classifies replay risk.
         }
+    }
+
+    private func askValidation(_ capture: AskCapture, task: Int, target: Ask.Target) -> ChildFrameWriter.Validation {
+        let safety = actions.safety
+        return ChildFrameWriter.Validation(queue: Actions.queue, live: { [weak self] in
+            self?.validateAskCapture(capture, task: task, target: target) == true
+        }, withPublicationFence: { write in
+            _ = safety.publishKey(task: task, revision: target.revision, epoch: target.epoch, pid: target.pid, write)
+        })
+    }
+
+    /// All live AX checks for admission run on the same owner as capture.
+    private func validateAskCapture(_ capture: AskCapture, task: Int, target: Ask.Target) -> Bool {
+        guard liveAskTarget(task) == target, Actions.frontmost() == target.pid else { return false }
+        if capture.message["screen"] != nil {
+            guard let id = (capture.message["capture"] as? [String: Any])?["id"] as? String,
+                  actions.validateSnapshot(id, task: task, revision: target.revision) else { return false }
+        }
+        return askIdentityIsLive(capture, task: task, target: target) && Actions.frontmost() == target.pid
+    }
+
+    private func askIdentityIsLive(_ capture: AskCapture, task: Int, target: Ask.Target) -> Bool {
+        guard liveAskTarget(task) == target,
+              let appTarget = actions.screen.target, appTarget.processIdentifier == target.pid,
+              !appTarget.isTerminated, appTarget.isActive,
+              !IsSecureEventInputEnabled() else { return false }
+        let app = AXUIElement.app(target.pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        defer { AXUIElementSetMessagingTimeout(app, 2) }
+        guard app.child(kAXFocusedWindowAttribute) == capture.window,
+              app.child(kAXFocusedUIElementAttribute) == capture.focus else { return false }
+        if capture.message["screen"] != nil {
+            guard let id = (capture.message["capture"] as? [String: Any])?["id"] as? String,
+                  actions.screen.snapshots.check(id, task: task, revision: target.revision, current: { identity, strict in
+                      guard identity.pid == target.pid, identity.scope == actions.screen.scopeGeneration,
+                            identity.window == capture.window, identity.focus == capture.focus,
+                            let window = capture.window, strict?() ?? Screen.matches(identity) else { return false }
+                      if let role = identity.pinnedRole {
+                          guard identity.root.child(kAXWindowAttribute) == window, identity.root.role == role,
+                                !identity.root.isSecure, let frame = identity.root.frame, !frame.isEmpty,
+                                let bounds = window.frame, bounds.contains(frame), frame != bounds,
+                                var focus = capture.focus else { return false }
+                          let deadline = DispatchTime.now().uptimeNanoseconds + 800_000_000
+                          for _ in 0..<80 {
+                              guard DispatchTime.now().uptimeNanoseconds < deadline, focus.pid == target.pid, !focus.isSecure else { return false }
+                              if focus == identity.root { return true }
+                              guard focus != window, let parent = focus.child(kAXParentAttribute) else { return false }
+                              focus = parent
+                          }
+                          return false
+                      }
+                      return identity.root == window
+                  }) else { return false }
+        }
+        return app.child(kAXFocusedWindowAttribute) == capture.window && app.child(kAXFocusedUIElementAttribute) == capture.focus
+            && appTarget.isActive && liveAskTarget(task) == target
+    }
+
+    private func captureFailed(_ pending: Ask) {
+        DispatchQueue.main.async { [weak self] in self?.failAsk(pending) }
+    }
+
+    private func failAsk(_ pending: Ask) {
+        guard isCurrentAsk(pending), !pending.accepted else { return }
+        let result = finish()
+        show(result.terminal.render(askOutcomeNotice(result.askOutcome)))
+    }
+
+    private func askOutcomeNotice(_ outcome: Ask.Outcome?) -> String {
+        switch outcome {
+        case .acceptanceUnknown: return RequestLabels.acceptanceUnknown
+        case .partialDisclosure, .fullDisclosure: return RequestLabels.disclosed
+        default: return "대상을 확인하지 못해 요청과 화면을 보내지 않았어. 읽을 영역에 포커스를 두고 다시 요청해줘."
+        }
+    }
+
+    private func invalidatePendingAsk() {
+        if let pending = ask, !pending.accepted { failAsk(pending) }
     }
 
     /// Apps full of passwords. Their window goes to Claude only when the request really needs it, never by itself.
@@ -457,9 +815,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func circled(_ all: [[CGPoint]], on windows: [Window?], task: Int, revision: Int) -> [String: Any] {
         guard let window = windows[0] else { return ["text": "The user drew where there is no app window."] }
         guard actions.safety.permission(task) == revision else { return [:] }
-        do { try actions.screen.select(windowAt: window.frame) } catch {
-            return ["text": (error as? Failure)?.text ?? error.localizedDescription]
-        }
         let strokes = zip(all, windows).filter { $1 == window }.map(\.0)
         var text = "", image: String?
         guard actions.safety.permission(task) == revision else { return [:] }
@@ -513,19 +868,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func post(_ message: [String: Any], stopNotice: String? = nil) {
+        // Result publication is not yet integrated with revocable, scoped
+        // tickets. Never put a potentially sensitive result on the legacy path.
+        guard message["type"] as? String != "result" else { return }
         guard TaskUI.allowsOutbound(message["type"] as? String) else { return }
         do { try bridge.send(message) } catch {
             if let stopNotice { show(stopNotice + "\n에이전트에 중지를 알리지 못했어."); return }
             guard view.job?.allowsAutomaticFinish != false else { return }
-            let job = view.job
-            finish()
-            show("\(Main.assistantName) 연결 실패. 앱을 다시 실행해줘. (\(error.localizedDescription))\n" + (job?.outcome ?? "결과 미확인"))
+            let result = finish()
+            show(result.terminal.render("\(Main.assistantName) 연결 실패. 앱을 다시 실행해줘. (\(error.localizedDescription))\n" + result.terminal.evidence))
         }
     }
 
     private func draftChanged(_ text: String) {
+        // InputView clears synchronously before onSend, with a draft callback
+        // carrying the empty buffer. Keep the pre-trim bytes for recovery.
+        if !editorText.utf8.elementsEqual(text.utf8) {
+            clearedEditorText = text.isEmpty ? editorText : nil
+            editorText = text
+            editorRevision += 1
+        } else if view.hasDraft, ask?.accepted == false { editorRevision += 1 } // marked input can start without changing bytes
         if busy {
             let editing = view.hasDraft
+            if editing { resultAuthorities.invalidateCurrent(); gameResultAttempts.cancelAll() }
+            if editing, interruptLook() { return }
+            if editing, let pending = ask, !pending.accepted { pause(task, typing: true); return }
+            if editing { ask?.transaction?.revoke() }
             actions.safety.setDraft(editing, task: task)
             if editing { pause(task, typing: true) }
             else if view.job?.paused == true { work("일시 정지") }
@@ -534,6 +902,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func pause(_ current: Int, typing: Bool = false) {
         guard current == task, busy, let job = view.job else { return }
+        resultAuthorities.invalidateCurrent()
+        gameResultAttempts.cancelAll()
+        if interruptLook() { return }
+        if let pending = ask, !pending.accepted {
+            let result = finish()
+            show(result.terminal.render(askOutcomeNotice(result.askOutcome)))
+            return
+        }
+        ask?.transaction?.revoke() // accepted: preserve the paused task, not Stop
         job.submission.close()
         guard actions.safety.setPaused(true, task: current) else { return }
         if job.approval != nil { view.answer = "" }
@@ -563,24 +940,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func stop(_ current: Int) {
         guard current == task, busy, let job = view.job else { return }
-        let unsent = !job.sent ? pendingRequest : nil
-        finish()
-        task += 1  // retire the task before showing or notifying Stop
+        let managed = ask != nil
+        let baseNotice = job.stopNotice
+        let result = finish(stopIfCommitted: true) { [weak self] publication in
+            guard let self, self.task == current, !self.busy, case .failed = publication else { return }
+            let shown = self.view.answer
+            guard shown == baseNotice || shown == "멈췄어. " + RequestLabels.acceptanceUnknown else { return }
+            self.show(shown + "\n에이전트에 중지를 알리지 못했어.")
+        }
         marks.clear()
-        show(job.stopNotice + (unsent.map { "\n보내지 않은 요청:\n" + $0 } ?? ""))
-        if let id = job.stopRequest(task: current) { post(["type": "stop", "task": id], stopNotice: job.stopNotice) }
+        let outcome = result.askOutcome
+        let notice = outcome == .acceptanceUnknown || outcome == .partialDisclosure || outcome == .fullDisclosure
+            ? "멈췄어. " + askOutcomeNotice(outcome) : baseNotice
+        show(result.terminal.render(notice))
+        if !managed, let id = job.stopRequest(task: current) { post(["type": "stop", "task": id], stopNotice: job.stopNotice) }
     }
 
-    private func finish() {
+    private func retireAsk(stopIfCommitted: Bool = true,
+                           stopCompletion: @escaping (ChildFrameWriter.Publication) -> Void = { _ in }) -> (Ask, Ask.Outcome)? {
+        guard let pending = ask else { return nil }
+        let stop = stopIfCommitted || !pending.accepted
+        let outcome = pending.retire(disclosure: { request in
+            switch request.disclosure {
+            case .none: return .none
+            case .partial: return .partial
+            case .full: return .full
+            }
+        }) { $0.revoke(stopIfCommitted: stop, stopCompletion: stopCompletion) == .committed }
+        ask = nil
+        return (pending, outcome)
+    }
+
+    private struct FinishResult {
+        let askOutcome: Ask.Outcome?
+        let terminal: LookAttemptCoordinator.Terminal
+    }
+
+    @discardableResult private func finish(stopIfCommitted: Bool = false, initialExposure: LookAttemptCoordinator.Exposure? = nil,
+                                           stopCompletion: @escaping (ChildFrameWriter.Publication) -> Void = { _ in }) -> FinishResult {
+        resultAuthorities.invalidateCurrent()
+        gameResultAttempts.cancelAll()
+        let generation = ask?.generation
+        let evidence = view.job?.outcome ?? "결과 미확인"
+        let exposure = LookAttemptCoordinator.merge(initialExposure, detachLookTickets())
+        let retired = retireAsk(stopIfCommitted: stopIfCommitted, stopCompletion: stopCompletion)
+        originalAskScope = nil
         view.job?.submission.close()
         actions.safety.block()
         busy = false
         actions.returnToUser(task)
         menuWanted = false
         view.job = nil
-        pendingRequest = nil
         answering = false
         view.status = ""
+        if let (pending, outcome) = retired, outcome == .unsent {
+            // Let an in-flight editor event finish first. An edit even back to
+            // empty, IME composition, or a successor task suppresses recovery.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.busy, self.task == pending.task, self.view.job == nil,
+                      let text = pending.restore(outcome, editorRevision: self.editorRevision, hasDraft: self.view.hasDraft) else { return }
+                if let input = self.view.input {
+                    input.string = text
+                    input.didChangeText()
+                    input.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+                } else { self.view.draft = text }
+            }
+        }
+        if exposure != nil, let generation {
+            bridge.retireResultGeneration(generation)
+        }
+        return FinishResult(askOutcome: retired?.1, terminal: .init(exposure: exposure, evidence: evidence))
     }
 
     private func handleEscape() {
@@ -607,6 +1036,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = view.dismissSuggestions()
             if busy { panels.releaseKey() } else { panels.bar.orderOut(nil) }
         } else { openBar() }
+    }
+
+    private func revokeLookTickets() {
+        _ = looks.detachAndRevoke()
+    }
+
+    private func detachLookTickets() -> LookAttemptCoordinator.Exposure? {
+        let pending = looks.detachAndRevoke()
+        return LookAttemptCoordinator.currentExposure(pending, task: task,
+            job: view.job.map { ObjectIdentifier($0.submission) }, generation: ask?.generation)
+    }
+
+    /// A current pending look cannot be paused safely: finish it explicitly.
+    /// Stale-only entries never change the requested current transition.
+    private func interruptLook() -> Bool {
+        let generation = ask?.generation
+        guard let exposure = detachLookTickets(), generation != nil else { return false }
+        let result = finish(stopIfCommitted: true, initialExposure: exposure)
+        show(result.terminal.render("멈췄어."))
+        return true
+    }
+
+    private func publishLook(_ response: [String: Any], scope: GuardedLookScope, window: AXUIElement,
+                             screenScope: Int, snapshot: String, attempt: LookAttemptCoordinator.Token) {
+        guard looks.active(attempt) else { return }
+        guard busy, task == scope.task, ask?.generation == scope.generation,
+              bridge.isCurrent(scope.generation), liveAskTarget(scope.task) == scope.target,
+              view.job?.permitsDelivery(task: scope.task, receivedEpoch: scope.jobEpoch) == true else { looks.fail(attempt); return }
+        let safety = actions.safety
+        let validation = ChildFrameWriter.Validation(queue: Actions.queue, live: { [weak self] in
+            guard let self, self.liveAskTarget(scope.task) == scope.target,
+                  self.actions.screen.scopeGeneration == screenScope,
+                  self.actions.screen.target?.processIdentifier == scope.target.pid,
+                  Actions.frontmost() == scope.target.pid, !IsSecureEventInputEnabled(),
+                  Self.focusedWindow(scope.target.pid) == window,
+                   self.actions.validateSnapshot(snapshot, task: scope.task, revision: scope.target.revision),
+                  Self.focusedWindow(scope.target.pid) == window,
+                  self.liveAskTarget(scope.task) == scope.target else { return false }
+            return true
+        }, withPublicationFence: { write in
+            _ = safety.publishKey(task: scope.task, revision: scope.target.revision, epoch: scope.target.epoch,
+                                  pid: scope.target.pid, write)
+        })
+        do {
+            let ticket = try bridge.publishGuardedResult(response, generation: scope.generation, validation: validation,
+                                                          until: DispatchTime.now().uptimeNanoseconds + 1_000_000_000) { [weak self] publication in
+                DispatchQueue.main.async {
+                    if case .published = publication { self?.looks.complete(attempt, published: true) }
+                    else { self?.looks.complete(attempt, published: false) }
+                }
+            }
+            looks.attach(attempt) {
+                let publication = ticket.revoke()
+                let bytes = ticket.bytesWritten
+                if case .published = publication { return .full }
+                return bytes > 0 ? .partial : .zero
+            }
+        } catch { looks.fail(attempt) } // Never replay an uncertain result.
+    }
+
+    private struct GuardedLookScope {
+        let task: Int, jobEpoch: Int
+        let target: Ask.Target
+        let generation: UInt64
     }
 
     private func receive(_ message: [String: Any]) {
@@ -640,8 +1133,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !panels.bar.isVisible { panels.bar.orderFrontRegardless() }
         case "call":
             guard let id = message["id"] as? Int, let tool = message["tool"] as? String,
+                  let args = message["args"] as? [String: Any],
                   view.job?.accept(id, task: task) == true else { return }
-            let args = message["args"] as? [String: Any] ?? [:], current = task
+            let current = task
+            // Until guarded result integration is complete, do not execute a
+            // call whose result cannot safely be delivered to its child.
+            guard TaskUI.guardedResultsEnabled else { return }
             let submitting = args["_draftToken"] != nil || args["_submitBeforeMs"] != nil
             var denial: [String: Any] = ["type": "result", "id": id, "task": current, "ok": false,
                                          "text": "Task unavailable. Never retry interrupted input."]
@@ -650,8 +1147,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   !submitting || (["press_key", "press_keys"].contains(tool) && (args["_draftToken"] as? String)?.isEmpty == false
                     && SubmissionDeadline(args["_submitBeforeMs"])?.isLive(at: SubmissionDeadline.now()) == true),
                   let revision = actions.safety.permission(current) else {
+                if tool == "look", args["_checkSnapshot"] == nil, !submitting {
+                    let generation = ask?.generation
+                    let result = finish(stopIfCommitted: true, initialExposure: .zero)
+                    if let generation { bridge.retireResultGeneration(generation) }
+                    show(result.terminal.render("화면 확인을 중단했어."))
+                    return
+                }
                 if submitting { view.job?.submission.rejectUnclaimed() }
                 post(denial); return
+            }
+            let gameTarget: AdmittedGameTarget?
+            if tool == "game_input" {
+                let safety = actions.safety
+                guard let admitted = AdmittedGameTarget.capture(revision: revision, permission: { safety.permission(current) },
+                                                                epoch: { safety.keyboardTargetEpoch }, target: { safety.target }) else {
+                    post(denial); return
+                }
+                gameTarget = admitted
+            } else {
+                gameTarget = nil
+            }
+            if tool == "look", args["_checkSnapshot"] == nil, !submitting {
+                guard let target = liveAskTarget(current), target.revision == revision,
+                      let generation = ask?.generation, ask?.accepted == true, bridge.isCurrent(generation) else {
+                    let generation = ask?.generation
+                    let result = finish(stopIfCommitted: true, initialExposure: .zero)
+                    if let generation { bridge.retireResultGeneration(generation) }
+                    show(result.terminal.render("화면 확인을 중단했어."))
+                    return
+                }
+                let scope = GuardedLookScope(task: current, jobEpoch: job.epoch, target: target, generation: generation)
+                let attempt = looks.begin(.init(task: current, job: ObjectIdentifier(job.submission), generation: generation, epoch: job.epoch)) { timeout in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: timeout)
+                }
+                Actions.queue.async { [self] in
+                    guard liveAskTarget(current) == target, Actions.frontmost() == target.pid,
+                          let window = Self.focusedWindow(target.pid), actions.screen.target?.processIdentifier == target.pid else {
+                        DispatchQueue.main.async { self.looks.fail(attempt) }; return
+                    }
+                    let screenScope = actions.screen.scopeGeneration
+                    var result = actions.run(tool, args, task: current, expectedRevision: revision)
+                    guard result["ok"] as? Bool == true, liveAskTarget(current) == target,
+                          actions.screen.scopeGeneration == screenScope, Self.focusedWindow(target.pid) == window,
+                          result["screen"] is String,
+                          let snapshot = (result["capture"] as? [String: Any])?["id"] as? String, !snapshot.isEmpty else {
+                        DispatchQueue.main.async { self.looks.fail(attempt) }; return
+                    }
+                    result.merge(["type": "result", "id": id, "task": current]) { $1 }
+                    let response = result
+                    DispatchQueue.main.async { [weak self] in
+                        self?.publishLook(response, scope: scope, window: window, screenScope: screenScope, snapshot: snapshot, attempt: attempt)
+                    }
+                }
+                return
+            }
+            // Screenshot has no independent capture witness yet.
+            if tool == "screenshot" {
+                let generation = ask?.generation
+                let result = finish(stopIfCommitted: true)
+                if let generation { bridge.retireResultGeneration(generation) }
+                show(result.terminal.render("스크린샷 결과 전달을 중단했어.\n" + result.terminal.evidence))
+                return
             }
             if tool == "own" {
                 actions.screen.snapshots.expire()
@@ -698,7 +1255,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     DispatchQueue.main.async { [self] in if current == task, busy { post(rejected) } }
                     return
                 }
-                var result = actions.run(tool, args, task: current, expectedRevision: revision)
+                var result: [String: Any]
+                if tool == "game_input", let gameTarget {
+                    result = gameTarget.run { epoch, pid in
+                        actions.run(tool, args, task: current, expectedRevision: revision,
+                                    admittedTargetEpoch: epoch, admittedTargetPID: pid)
+                    }
+                } else if tool == "game_input" {
+                    result = ["ok": false, "text": "Missing admitted game target authority. Do not retry."]
+                } else {
+                    result = actions.run(tool, args, task: current, expectedRevision: revision)
+                }
                 guard safety.permission(current) == revision else {
                     DispatchQueue.main.async { [self] in if current == task, busy { post(rejected) } }
                     return
@@ -733,19 +1300,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case "error":
             guard let job = view.job, job.allowsAutomaticFinish else { return }
-            finish()
-            show((message["message"] as? String ?? "알 수 없는 오류") + "\n" + job.outcome)
+            let result = finish()
+            show(result.terminal.render((message["message"] as? String ?? "알 수 없는 오류") + "\n" + job.outcome))
         case "done":
             guard var job = view.job, job.allowsAutomaticFinish else { return }
             job.recordCompletion(message)
+            view.job = job
             let current = task, opensMenu = menuWanted && approval == nil
-            finish()
+            let result = finish()
             // Not from here: an open menu holds up this call, and with it every message, until it closes.
             if opensMenu { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in
                 if task == current && !busy && !view.hasDraft { openMenu() }
             } }
             view.finished = true
-            show(job.completionNotice(answer: view.answer))
+            show(result.terminal.render(job.completionNotice(answer: view.answer)))
             NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                                  userInfo: [.announcement: view.answer, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         default: break
@@ -824,6 +1392,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Watching the user's own input
 
+    private func watchAskWorkspace() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
+                     NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification] {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                // Before a candidate exists, the user must be able to bring the
+                // intended game forward. Once checking starts, any switch revokes it.
+                let foregroundEvent = note.name == NSWorkspace.didActivateApplicationNotification || note.name == NSWorkspace.didDeactivateApplicationNotification
+                if !foregroundEvent || (self.gameSelection.phase != .picking && self.gameSelection.phase != .confirming) {
+                    self.invalidateGameWindowSelection()
+                }
+                guard let pending = self.ask, !pending.accepted else { return }
+                let expected = pending.target?.pid ?? self.actions.safety.target
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                switch note.name {
+                case NSWorkspace.didActivateApplicationNotification:
+                    if (pid ?? Actions.frontmost()) == expected { return } // includes the pre-capture drawing retarget
+                case NSWorkspace.didDeactivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification:
+                    // The intentional drawing retarget happened before staging;
+                    // its old app's delayed deactivation is not a new switch.
+                    if let pid, pid != expected { return }
+                default: break
+                }
+                self.failAsk(pending)
+            })
+        }
+    }
+
     /// Observe the actual receiving window, even when idle or without a session tap.
     private func watchOutsideClicks() {
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
@@ -880,19 +1478,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let isShortcut = registeredHotKey.map { code == $0.code && pressed == $0.flags } ?? false
             if !isShortcut,
                TaskUI.typing(code: code, pid: event.getIntegerValueField(.eventSourceUnixProcessID),
-                             command: pressed.contains(.maskCommand), control: pressed.contains(.maskControl)) {
+                              command: pressed.contains(.maskCommand), control: pressed.contains(.maskControl)) {
+                if ask?.accepted == false {
+                    pause(task, typing: true) // revoke before external typing can change Safety
+                    return true
+                }
                 if !panels.bar.isKeyWindow {
+                    resultAuthorities.invalidateCurrent()
+                    ask?.transaction?.revoke()
                     safety.typedExternally(task: task)
                 }
                 pause(task, typing: true)
             }
-            if !atTarget || panels.bar.isKeyWindow || isShortcut { safety.inputSeen() } else { safety.intervened() }
+            if !atTarget || panels.bar.isKeyWindow || isShortcut { safety.inputSeen() }
+            else { invalidatePendingAsk(); safety.intervened() }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .scrollWheel:
             // Event locations count from the top of the main screen, windows from its bottom.
             let top = NSScreen.screens.first?.frame.maxY ?? 0
             let point = CGPoint(x: event.location.x, y: top - event.location.y)
             let onChat = panels.isDragged || panels.contains(point)
-            !onChat && Self.touches(safety.target, at: point, isFront: atTarget) ? safety.intervened() : safety.inputSeen()
+            if !onChat && Self.touches(safety.target, at: point, isFront: atTarget) { invalidatePendingAsk(); safety.intervened() }
+            else { safety.inputSeen() }
         default: safety.inputSeen()  // moving the pointer pauses, but does not change the screen
         }
         return true
@@ -925,7 +1531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return success
     }
 
-    func menuWillOpen(_ menu: NSMenu) { actions.safety.menuOpen = true }
+    func menuWillOpen(_ menu: NSMenu) { invalidatePendingAsk(); actions.safety.menuOpen = true }
     func menuDidClose(_ menu: NSMenu) { actions.safety.menuOpen = false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -959,6 +1565,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("마지막 답변 다시 보기", to: menu, #selector(showAgain))
         add("작업 기록 보기", to: menu, #selector(openHistory))
         add("화면에 그리기" + (drawKeyRef == nil ? "" : " (\(HotKey.drawName))"), to: menu, #selector(toggleDrawing))
+        let gameWindow = menu.addItem(withTitle: GameWindowEntry.menuTitle, action: #selector(selectGameWindow), keyEquivalent: "")
+        gameWindow.target = self
+        gameWindow.toolTip = "게임 창 선택은 아직 사용할 수 없어."
         add("위치 처음으로", to: menu, #selector(resetPlace))
         if !TaskUI.askLocked { add("새 대화", to: menu, #selector(newChat)) }
         if !usage.isEmpty { menu.addItem(withTitle: usage, action: nil, keyEquivalent: "") }
@@ -997,6 +1606,178 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickMode(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: "mode") }
     @objc private func pickModel(_ item: NSMenuItem) { UserDefaults.standard.set(item.representedObject, forKey: Self.modelKey) }
     @objc private func toggleGame() { UserDefaults.standard.set(!game, forKey: "mathbong_game") }
+
+    private func beginGameWindowSelection() {
+        guard !terminating, !busy, view.job == nil, view.gameWindowConfirmation == nil else { return }
+        let token = UUID().uuidString, currentTask = task
+        guard gameSelection.begin(token: token, task: currentTask, present: { _ in }) else { return }
+        MainActor.assumeIsolated {
+            let picker = WindowPicker()
+            self.gamePicker = picker
+            picker.present { [weak self] result in
+                guard let self else { return }
+                guard self.gameSelection.phase == .picking, self.gameSelection.token == token,
+                      self.task == currentTask, !self.terminating, !self.busy, self.view.job == nil else { return }
+                self.gamePicker = nil
+                guard case .success(let filter) = result,
+                      filter.style == .window, filter.includedWindows.count == 1,
+                      self.gameSelection.selected(token: token, task: currentTask) else {
+                    _ = self.gameSelection.finish(token: token)
+                    return
+                }
+                self.selectedGameFilter = filter
+                let window = filter.includedWindows[0]
+                let revision = self.view.showGameWindowConfirmation(token: token, captureAvailable: true,
+                    captureName: window.title, targetAvailable: false, targetName: nil)
+                guard let revision else { self.endGameWindowSelection(token); return }
+                guard self.gameSelection.bindRevision(revision, token: token) else {
+                    self.view.invalidateGameWindowConfirmation(token: token, revision: revision)
+                    self.endGameWindowSelection(token)
+                    return
+                }
+                self.gameConfirmationRevision = revision
+                self.panels.showBox(refreshBackdrop: false)
+            }
+        }
+    }
+
+    private func endGameWindowSelection(_ token: String) {
+        guard gameSelection.finish(token: token) else { return }
+        stopGameFocusMonitor()
+        selectedGameFilter = nil
+        gameCandidate = nil
+        confirmedGamePair = nil
+        gameConfirmationRevision = nil
+        gamePicker = nil
+    }
+
+    private func cancelGameWindowSelection(_ token: String, revision: UInt64) {
+        guard gameSelection.cancel(token: token, revision: revision) else { return }
+        stopGameFocusMonitor()
+        selectedGameFilter = nil
+        gameCandidate = nil
+        confirmedGamePair = nil
+        gameConfirmationRevision = nil
+    }
+
+    private func checkGameWindowForeground(_ token: String, revision: UInt64, attempt: UInt64) {
+        let currentTask = task
+        guard !terminating, !busy, view.job == nil, let filter = selectedGameFilter,
+              filter.includedWindows.count == 1,
+              gameSelection.check(token: token, revision: revision, attempt: attempt, task: currentTask) else { return }
+        gameCandidate = nil
+        let ownerPID = filter.includedWindows[0].owningApplication?.processID
+        stopGameFocusMonitor()
+        guard let ownerPID, ownerPID > 0 else {
+            _ = gameSelection.acquired(token: token, revision: revision, attempt: attempt, task: currentTask, success: false)
+            view.updateGameWindowForeground(token: token, revision: revision, attempt: attempt, available: false, name: nil)
+            return
+        }
+        let monitor = GameFocusMonitor(pid: ownerPID, lifetime: 30_000_000_000)
+        guard let handoff = GameFocusHandoff(stamp: monitor.stamp(), current: { [weak monitor] stamp in
+            monitor?.isCurrent(stamp) == true
+        }) else {
+            monitor.stop()
+            _ = gameSelection.acquired(token: token, revision: revision, attempt: attempt, task: currentTask, success: false)
+            view.updateGameWindowForeground(token: token, revision: revision, attempt: attempt, available: false, name: nil)
+            return
+        }
+        gameFocusMonitor = monitor
+        gameFocusHandoff = handoff
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self, weak monitor] _ in
+            guard let self, let monitor, self.gameFocusMonitor === monitor else { return }
+            if self.gameFocusHandoff?.isCurrent() != true { self.invalidateGameWindowSelection() }
+        }
+        gameFocusTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        Actions.queue.async { [weak self] in
+            // Owner PID is only a necessary mismatch check, never window identity.
+            let candidate = try? LiveCandidate.acquire(using: LiveGameCandidateProbe(), pickerOwnerPID: ownerPID)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.terminating, !self.busy, self.view.job == nil,
+                      self.gameFocusMonitor === monitor else { return }
+                guard self.gameFocusHandoff?.isCurrent() == true else { self.invalidateGameWindowSelection(); return }
+                guard
+                      self.gameSelection.acquired(token: token, revision: revision, attempt: attempt,
+                                                  task: self.task, success: candidate != nil) else { return }
+                if candidate == nil { self.stopGameFocusMonitor() }
+                self.gameCandidate = candidate
+                let name = candidate.map { [$0.appLabel, $0.windowLabel].joined(separator: " › ") }
+                self.view.updateGameWindowForeground(token: token, revision: revision, attempt: attempt,
+                                                     available: candidate != nil, name: name)
+            }
+        }
+    }
+
+    private func confirmGameWindowSelection(_ token: String, revision: UInt64) {
+        let currentTask = task
+        guard gameSelection.token == token, gameSelection.revision == revision,
+              gameSelection.phase == .candidate else { return }
+        guard gameFocusHandoff?.isCurrent() == true else { invalidateGameWindowSelection(); return }
+        guard !terminating, !busy, view.job == nil, let filter = selectedGameFilter,
+              let candidate = gameCandidate, let monitor = gameFocusMonitor,
+              gameSelection.confirm(token: token, revision: revision, task: currentTask) else { return }
+        let attempt = gameSelection.attempt, stamp = gameSelection.invalidationStamp
+        let now = DispatchTime.now().uptimeNanoseconds
+        let deadline = now.addingReportingOverflow(1_000_000_000)
+        guard !deadline.overflow else { invalidateGameWindowSelection(); return }
+        Actions.queue.async { [weak self] in
+            let valid = (try? candidate.validatedWindow()) != nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.terminating, !self.busy, self.view.job == nil,
+                      self.gameFocusMonitor === monitor else { return }
+                let focusCurrent = self.gameFocusHandoff?.isCurrent() == true
+                guard
+                      self.gameSelection.validated(token: token, revision: revision, attempt: attempt,
+                          task: self.task, success: valid, stamp: stamp,
+                          focusStampAtValidation: 1, focusStampAtInstall: focusCurrent ? 1 : nil,
+                          deadline: deadline.partialValue, now: DispatchTime.now().uptimeNanoseconds) else { return }
+                self.selectedGameFilter = nil
+                self.gameCandidate = nil
+                self.gameConfirmationRevision = nil
+                if self.gameSelection.phase == .confirmed { self.confirmedGamePair = (filter, candidate, stamp) }
+                else { self.confirmedGamePair = nil; self.stopGameFocusMonitor() }
+            }
+        }
+    }
+
+    private func invalidateGameWindowSelection() {
+        let token = gameSelection.token
+        gameSelection.invalidate()
+        stopGameFocusMonitor()
+        selectedGameFilter = nil
+        gameCandidate = nil
+        confirmedGamePair = nil
+        if let token, let revision = gameConfirmationRevision {
+            view.invalidateGameWindowConfirmation(token: token, revision: revision)
+        }
+        let picker = gamePicker
+        gamePicker = nil
+        MainActor.assumeIsolated { picker?.cancel() }
+    }
+    private func stopGameFocusMonitor() {
+        gameFocusTimer?.invalidate()
+        gameFocusTimer = nil
+        gameFocusHandoff = nil
+        gameFocusMonitor?.stop()
+        gameFocusMonitor = nil
+    }
+    @objc private func selectGameWindow() {
+        guard !terminating else { return }
+        if view.gameWindowConfirmation != nil { panels.showBox(refreshBackdrop: false); return }
+        switch GameWindowEntry.action(askLocked: TaskUI.askLocked, busy: busy || view.job != nil,
+                                      confirmationOpen: false,
+                                      ready: Self.gameWindowSelectionReady) {
+        case .busy:
+            // Never replace an active task's status, approval, or confirmation.
+            NSSound.beep()
+        case .unavailable:
+            view.commands = GameWindowEntry.notice(askLocked: TaskUI.askLocked)
+            panels.linger(7, refreshBackdrop: false)
+        case .invoke:
+            onGameWindowSelectionRequested?()
+        }
+    }
     @objc private func pickHotKey(_ item: NSMenuItem) {
         guard let name = item.representedObject as? String, HotKey.all.contains(where: { $0.name == name }) else { return }
         _ = activateHotKey(name, persist: true)
@@ -1004,18 +1785,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleLogin() { setLogin(!opensAtLogin) }
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func newChat() {
+        guard !terminating else { return }
         guard view.job?.paused != true else { return }
         guard !TaskUI.askLocked else { showAskLock(); return }
-        finish()
+        let result = finish(stopIfCommitted: true)
         stopDrawing()
+        invalidateGameWindowSelection()
         task += 1
-        view.answer = ""
+        if result.terminal.exposure == nil { view.answer = "" }
+        else { show(result.terminal.render("새 대화를 시작했어.")) }
         panels.hideBox()
         post(["type": "new_chat", "task": task])
         panels.openBar()
     }
 }
-
 /// Run with --self-check. Covers the pure logic; the rest needs a real screen.
 func selfCheck() {
     func expect(_ ok: Bool, _ what: String) {
@@ -1228,3 +2011,4 @@ func selfCheck() {
     let last = step(CGRect(x: 20, y: 20, width: 10, height: 10), 0.4)
     expect(last.1 && last.0 == [.up("left")] && reflex.release().isEmpty, "at the end no key stays down")
 }
+#endif

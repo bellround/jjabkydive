@@ -878,6 +878,35 @@ async def test_scope_and_game():
     assert s.ran == ['game_input']
 
 
+async def test_game_prompt_and_claude_schema_offline():
+    class Claude:
+        def __init__(self): self.prompts = []
+        async def query(self, prompt): self.prompts.append(prompt)
+        async def set_model(self, model): pass
+        async def receive_response(self):
+            if False: yield None
+
+    prompts = []
+    for task, model, caps in [(1, 'sonnet', []), (2, 'game', ['game_input'])]:
+        client = Claude()
+        a = A.Agent(lambda _: None, client=client)
+        a.record = lambda kind, text: None
+        await a.handle({'type': 'ask', 'task': task, 'text': 'play', 'model': model, 'capabilities': caps})
+        await a.running
+        prompts.extend(client.prompts)
+    assert A.GAME_PROMPT not in prompts[0] and A.GAME_PROMPT in prompts[1]
+    for phrase in ('short safe burst', 'fresh screenshot', 'not observed success', 'automatically replaying', 'no then parameter'):
+        assert phrase in prompts[1]
+    tool = next(t for t in a.screen_tools(claude=True) if t.name == 'game_input')
+    schema = tool.input_schema
+    assert schema['additionalProperties'] is False and 'then' not in schema['properties']
+    assert schema['properties']['duration_ms']['maximum'] == 2000
+    assert schema['properties']['dx']['minimum'] == -1000 and schema['properties']['dx']['maximum'] == 1000
+    assert 'acknowledgement does not confirm' in tool.description
+    a.configure(dict(text='play', model='sonnet', capabilities=['game_input']))
+    assert 'game_input' not in {t.name for t in a.screen_tools(claude=True)}
+
+
 async def test_passive_wait_mask_and_stale():
     s = Swift('never')
     a = s.agent

@@ -62,6 +62,19 @@ class MathbongAgentTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatch(type="ask", task=1, text="hello", mathbong_model="selected")
         self.assertEqual(self.payloads[0]["model"], "selected")
 
+    async def test_game_prompt_and_schema_offline(self):
+        await self.dispatch(type='ask', task=1, text='play', model='game', capabilities=['game_input'])
+        payload = self.payloads[0]
+        prompt = payload['messages'][-1]['content']
+        for phrase in ('short safe burst', 'fresh screenshot', 'not observed success', 'automatically replaying', 'no then parameter'):
+            self.assertIn(phrase, prompt)
+        tool = next(t['function'] for t in payload['tools'] if t['function']['name'] == 'game_input')
+        schema = tool['parameters']
+        self.assertFalse(schema['additionalProperties'])
+        self.assertNotIn('then', schema['properties'])
+        self.assertEqual(schema['properties']['duration_ms']['maximum'], 2000)
+        self.assertIn('acknowledgement does not confirm', tool['description'])
+
     async def test_admission_blocks_provider_after_halt_barrier(self):
         for intervention in ('stop', 'pause', 'draft', 'new_task', 'throw', 'allow'):
             entered, release = asyncio.Event(), asyncio.Event()
