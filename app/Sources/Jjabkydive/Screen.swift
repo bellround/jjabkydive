@@ -5,61 +5,6 @@ import ScreenCaptureKit
 
 struct Failure: Error { let text: String; init(_ text: String) { self.text = text } }
 
-/// Groundwork only. The caller must independently establish that this exact CG
-/// window is the AX window in the immutable scope. PID, title and frame are not
-/// such proof. Never construct this from a best-effort AX-to-CG match.
-struct BoundedShotScope<Element: Equatable>: Equatable {
-    let windowID: CGWindowID
-    let pid: pid_t
-    let window, root, focus: Element
-    let task, revision, generation, targetEpoch: Int
-    let frame: CGRect
-}
-
-struct BoundedShotCandidate: Equatable {
-    let id: CGWindowID
-    let pid: pid_t
-    let frame: CGRect
-}
-
-enum BoundedShot {
-    static let unavailable = Failure("Bounded screenshot identity is unavailable or changed.")
-
-    /// Select only by independently established ID. Other fields are checks,
-    /// never identity evidence. Duplicate IDs and invalid geometry fail closed.
-    static func select<Element>(_ scope: BoundedShotScope<Element>, candidates: [BoundedShotCandidate],
-                                current: BoundedShotScope<Element>?, safe: Bool) throws -> Int {
-        let f = scope.frame
-        guard safe, current == scope, scope.windowID != 0, scope.pid > 0,
-              [f.minX, f.minY, f.width, f.height].allSatisfy({ $0.isFinite }),
-              f.width >= 1, f.height >= 1 else { throw unavailable }
-        let matches = candidates.indices.filter { candidates[$0].id == scope.windowID }
-        guard matches.count == 1, let index = matches.first,
-              candidates[index].pid == scope.pid, candidates[index].frame == f else { throw unavailable }
-        return index
-    }
-
-    /// Whole-window only: sourceRect is ignored for desktop-independent windows.
-    /// Caller must revalidate scope and safety after capture and at publication;
-    /// this helper does not provide those fences or establish correspondence.
-    static func filter<Element>(_ scope: BoundedShotScope<Element>, windows: [SCWindow],
-                                current: BoundedShotScope<Element>?, safe: Bool) throws -> (SCContentFilter, SCStreamConfiguration) {
-        let candidates = windows.map { BoundedShotCandidate(id: $0.windowID, pid: $0.owningApplication?.processID ?? 0, frame: $0.frame) }
-        let index = try select(scope, candidates: candidates, current: current, safe: safe)
-        let filter = SCContentFilter(desktopIndependentWindow: windows[index])
-        let config = SCStreamConfiguration()
-        config.includeChildWindows = false
-        config.showsCursor = false
-        config.colorSpaceName = CGColorSpace.sRGB
-        let scale = CGFloat(filter.pointPixelScale)
-        guard scale.isFinite, scale > 0 else { throw unavailable }
-        let width = (scope.frame.width * scale).rounded(), height = (scope.frame.height * scale).rounded()
-        guard width >= 1, height >= 1, width <= 8192, height <= 8192 else { throw unavailable }
-        config.width = Int(width); config.height = Int(height)
-        return (filter, config)
-    }
-}
-
 /// Converts pixels of a scaled screenshot to global screen points (top-left origin).
 struct ShotMap: Equatable {
     let window: CGRect  // window frame when the picture was taken
@@ -165,12 +110,6 @@ struct Versions<Element: Hashable> {
         ambiguous = []
         confirmable = []
         complete = true
-    }
-
-    /// An IPC result may leave this process before the resume commits. Never
-    /// recycle its staged numbers, even if its cache is later discarded.
-    mutating func reserveNumbers(from staged: Self) {
-        lastElement = max(lastElement, staged.lastElement)
     }
 
     func element(_ id: String) throws -> Element {
@@ -326,29 +265,6 @@ struct CaptureInfo {
 struct ScreenRead {
     let text: String
     let capture: CaptureInfo?
-    let originalScope: OriginalAXScope?
-
-    init(text: String, capture: CaptureInfo?, originalScope: OriginalAXScope? = nil) {
-        self.text = text
-        self.capture = capture
-        self.originalScope = originalScope
-    }
-}
-
-/// Separate from an expiring pagination lease. Only the initial read can
-/// mint this; a later look cannot replace the app instance, window or root.
-struct OriginalAXScope {
-    let owner: NSRunningApplication
-    let task, generation, targetEpoch: Int
-    let span: StrictSpan<AXUIElement>
-
-    fileprivate init(owner: NSRunningApplication, task: Int, generation: Int, targetEpoch: Int, span: StrictSpan<AXUIElement>) {
-        self.owner = owner
-        self.task = task
-        self.generation = generation
-        self.targetEpoch = targetEpoch
-        self.span = span
-    }
 }
 
 struct SnapshotIdentity<Element: Equatable>: Equatable {
@@ -366,7 +282,6 @@ final class SnapshotSlot<Element: Equatable> {
         let id: String
         let task, revision: Int
         let identity: SnapshotIdentity<Element>
-        let validate: (() -> Bool)?
     }
     private let lock = NSLock()
     private var generation = 0
@@ -379,31 +294,18 @@ final class SnapshotSlot<Element: Equatable> {
         return generation
     }
 
-    func isCurrent(_ generation: Int) -> Bool {
+    func publish(_ id: String, task: Int, revision: Int, identity: SnapshotIdentity<Element>, generation: Int) {
         lock.lock(); defer { lock.unlock() }
-        return self.generation == generation
-    }
-
-    @discardableResult
-    func publish(_ id: String, task: Int, revision: Int, identity: SnapshotIdentity<Element>, generation: Int,
-                 validate: (() -> Bool)? = nil) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard self.generation == generation else { return false }
-        latest = Lease(id: id, task: task, revision: revision, identity: identity, validate: validate)
-        return true
+        guard self.generation == generation else { return }
+        latest = Lease(id: id, task: task, revision: revision, identity: identity)
     }
 
     func check(_ id: String, task: Int, revision: Int, current: (SnapshotIdentity<Element>) -> Bool) -> Bool {
-        check(id, task: task, revision: revision) { identity, _ in current(identity) }
-    }
-
-    func check(_ id: String, task: Int, revision: Int,
-               current: (SnapshotIdentity<Element>, (() -> Bool)?) -> Bool) -> Bool {
         lock.lock()
         let candidate = latest, stamp = generation
         lock.unlock()
         guard let candidate, candidate.id == id, candidate.task == task, candidate.revision == revision else { return false }
-        let matched = current(candidate.identity, candidate.validate)
+        let matched = current(candidate.identity)
         lock.lock(); defer { lock.unlock() }
         guard generation == stamp, latest?.id == id else { return false }
         if !matched { latest = nil }
@@ -606,22 +508,19 @@ final class Screen {
     static let named: Set<String> = ["AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXCheckBox", "AXRadioButton",
                                      "AXPopUpButton", "AXCell", "AXRow", "AXTab", "AXMenuBarItem", "AXDisclosureTriangle"]
     static let editable: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
-    static let other: Set<String> = ["AXSlider", "AXIncrementor", "AXHeading", "AXImage", "AXStaticText", "AXSwitch"]
+    private static let other: Set<String> = ["AXSlider", "AXIncrementor", "AXHeading", "AXImage", "AXStaticText", "AXSwitch"]
     private static let chromium = ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser",
                                    "org.chromium", "com.vivaldi", "com.operasoftware", "com.naver.Whale", "aside"]
 
     let snapshots = SnapshotSlot<AXUIElement>()
-    let captureAuthority = CaptureAuthority()
     var target: NSRunningApplication? {
         didSet {
-            captureAuthority.invalidate()
             scopeGeneration += 1
             snapshots.expire()
             if target != oldValue { transcriptTokens.reset() }
         }
     }
     private(set) var scopeGeneration = 0
-    private var initialObservationUsed = false
     private(set) var focusOnly = false
     private var pin: (pid: pid_t, window: AXUIElement, root: AXUIElement, role: String)?
     private(set) var targetPath: String?
@@ -630,11 +529,9 @@ final class Screen {
 
     /// Called once, before any initial observation. A failed pin stays restricted.
     func beginScope(focusOnly: Bool) throws {
-        captureAuthority.invalidate()
         forget()
         transcriptTokens.reset()
         scopeGeneration += 1
-        initialObservationUsed = false
         self.focusOnly = focusOnly
         pin = nil
         targetPath = nil
@@ -696,12 +593,11 @@ final class Screen {
     }
 
     /// For when something else than our own action may have changed the screen.
-    @discardableResult func forget() -> Int {
-        let generation = snapshots.expire()
+    func forget() {
+        snapshots.expire()
         versions.forget()
         versionRoot = nil
         pictures.removeAll()
-        return generation
     }
 
     func requireTarget() throws -> NSRunningApplication {
@@ -800,9 +696,7 @@ final class Screen {
     func look(within marks: [CGRect]? = nil) throws -> String { try read(within: marks).text }
 
     /// Walk the very same AX root recorded in the lease, never a separately selected window.
-    func read(within marks: [CGRect]? = nil, task: Int? = nil, revision: Int? = nil, initialEpoch: Int? = nil) throws -> ScreenRead {
-        let originalEpoch = initialObservationUsed ? nil : initialEpoch
-        initialObservationUsed = true
+    func read(within marks: [CGRect]? = nil, task: Int? = nil, revision: Int? = nil) throws -> ScreenRead {
         let generation = snapshots.expire()
         let target = try requireTarget(), pid = target.processIdentifier
         guard !focusOnly || marks == nil else { throw Self.restricted }
@@ -1155,95 +1049,7 @@ final class Screen {
         if let identity, let task, let revision, marks == nil {
             snapshots.publish(info.id, task: task, revision: revision, identity: identity, generation: generation)
         }
-        let original = identity.flatMap { snapshot -> OriginalAXScope? in
-            guard let originalEpoch, marks == nil, let task, snapshots.isCurrent(generation) else { return nil }
-            return OriginalAXScope(owner: target, task: task, generation: snapshot.scope, targetEpoch: originalEpoch,
-                                   span: StrictSpan(window: snapshot.window, root: root,
-                                                    focusPolicy: snapshot.pinnedRole.map { .subtree(role: $0) } ?? .window))
-        }
-        return ScreenRead(text: text, capture: identity == nil || marks != nil ? nil : info, originalScope: original)
-    }
-
-    struct StagedResume {
-        fileprivate let text: String
-        fileprivate let info: CaptureInfo
-        fileprivate let versions: Versions<Node>
-        fileprivate let anchor: OriginalAXScope
-        fileprivate let witness: StrictAXWalk<AXUIElement>.Witness
-        fileprivate let generation: Int
-    }
-
-    /// Queue only. This never calls the regular read path and never installs
-    /// any of the staged text/IDs, even on a successful acquisition.
-    func readResume(_ anchor: OriginalAXScope, current: @escaping () -> Bool) throws -> StagedResume {
-        guard current(), target === anchor.owner, scopeGeneration == anchor.generation else { throw StrictAXWalk<AXUIElement>.lost }
-        let generation = forget()  // old IDs/shots cannot survive a resumed observation
-        lastText = ""
-        lastCrop = nil
-        transcriptTokens.reset()
-        let isCurrent = { [snapshots] in current() && snapshots.isCurrent(generation) }
-        guard isCurrent(), AXIsProcessTrusted(), !anchor.owner.isTerminated,
-              Actions.frontmost() == anchor.pid else { throw StrictAXWalk<AXUIElement>.lost }
-        let read = try anchor.withSource {
-            try StrictAXWalk(anchor.span, source: $0, current: isCurrent).collect { anchor.owner.localizedName ?? "?" }
-        }
-        guard isCurrent() else { throw StrictAXWalk<AXUIElement>.lost }
-        var staged = versions
-        let eligible = Set(read.rows.indices.filter { read.rows[$0].addressable })
-        let shown = eligible.intersection(read.exposed)
-        let ids = staged.add(read.rows.map { Node(element: $0.element, role: $0.role, label: $0.label, labelKnown: $0.addressable) },
-                             complete: read.reasons.isEmpty, exposed: shown, eligible: eligible, name: Self.name)
-        var text = read.header + read.exposed.map { (shown.contains($0) ? "\(ids[$0]) " : "") + read.rows[$0].line }.joined(separator: "\n")
-        if !read.reasons.isEmpty { text += "\n(cut: \(read.reasons.joined(separator: ", ")))" }
-        let reading = StagedResume(text: text, info: CaptureInfo(cutReasons: read.reasons), versions: staged,
-                                   anchor: anchor, witness: read.witness, generation: generation)
-        guard validateResume(reading, current: current) else { throw StrictAXWalk<AXUIElement>.lost }
-        versions.reserveNumbers(from: staged)
-        return reading
-    }
-
-    /// Main or action queue: only immutable evidence and the synchronized slot
-    /// are consulted. No content is exported by validation.
-    func validateResume(_ staged: StagedResume, current: @escaping () -> Bool) -> Bool {
-        let valid = { [snapshots] in current() && snapshots.isCurrent(staged.generation) }
-        return Self.matchesResume(staged.anchor, staged.witness, current: valid)
-    }
-
-    func resumeStageCurrent(_ staged: StagedResume) -> Bool { snapshots.isCurrent(staged.generation) }
-
-    private static func matchesResume(_ anchor: OriginalAXScope, _ witness: StrictAXWalk<AXUIElement>.Witness,
-                                      current: @escaping () -> Bool) -> Bool {
-        guard current(), AXIsProcessTrusted(), !anchor.owner.isTerminated, Actions.frontmost() == anchor.pid else { return false }
-        let matched: Void? = anchor.withSource {
-            try? StrictAXWalk(anchor.span, source: $0, current: current).validate(witness)
-        }
-        return matched != nil && Actions.frontmost() == anchor.pid && !IsSecureEventInputEnabled() && current()
-    }
-
-    static func resumePayload(_ reading: StagedResume) -> [String: Any] {
-        var payload: [String: Any] = ["ok": true, "screen": reading.text, "capture": reading.info.ipc]
-        if case .subtree(let role) = reading.anchor.span.focusPolicy { payload["targetPath"] = "Focus / \(role)" }
-        return payload
-    }
-
-    /// Queue only, after publication. Nothing staged may become actionable
-    /// until the caller successfully commits the Safety resume transition.
-    func installResume(_ reading: StagedResume, revision: Int) -> Bool {
-        let anchor = reading.anchor, witness = reading.witness, generation = reading.generation, slot = snapshots
-        guard target === anchor.owner, scopeGeneration == anchor.generation, slot.isCurrent(generation) else { return false }
-        let role: String?
-        switch anchor.span.focusPolicy { case .window: role = nil; case .subtree(let pinned): role = pinned }
-        let identity = SnapshotIdentity(pid: anchor.pid, window: anchor.span.window, root: anchor.span.root,
-                                        focus: witness.focus, scope: anchor.generation, pinnedRole: role)
-        let installed = slot.publish(reading.info.id, task: anchor.task, revision: revision, identity: identity, generation: generation) { [weak slot] in
-            Self.matchesResume(anchor, witness) { slot?.isCurrent(generation) == true }
-        }
-        guard installed else { return false }
-        versions = reading.versions
-        versionRoot = anchor.span.root
-        lastText = reading.text
-        transcriptTokens.reset()
-        return true
+        return ScreenRead(text: text, capture: identity == nil || marks != nil ? nil : info)
     }
 
     static func isRepeated(_ text: String, in cell: String) -> Bool { !text.isEmpty && !cell.isEmpty && cell.contains(text) }
@@ -1379,9 +1185,37 @@ final class Screen {
 
     private func capturing<T>(_ crop: (region: CGRect, scale: CGFloat)?,
                               _ use: @escaping (ShotMap, SCContentFilter, SCStreamConfiguration) async throws -> T) throws -> T {
-        // General AX scope has no independently proven CGWindowID. Do not
-        // use an application/display filter or infer correspondence by frame.
-        throw BoundedShot.unavailable
+        guard !focusOnly else { throw Self.restricted }
+        let target = try requireTarget()
+        guard CGPreflightScreenCaptureAccess() else {
+            throw Failure("Screen Recording permission is missing. Tell the user: 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 \(Main.appName)를 켜고 앱을 다시 실행해줘.")
+        }
+        guard let frame = try window().frame else { throw Failure("Could not find the window position.") }
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<T, Error> = .failure(Failure("The screenshot took too long."))
+        Task.detached {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                func area(_ display: SCDisplay) -> CGFloat { let r = display.frame.intersection(frame); return r.isNull ? 0 : r.width * r.height }
+                guard let display = content.displays.max(by: { area($0) < area($1) }), area(display) > 0,
+                      let app = content.applications.first(where: { $0.processID == target.processIdentifier })
+                else { throw Failure("The window is not visible on any screen.") }
+                // Only the target app is in the picture, so the chat window and other apps never are.
+                let filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+                let map = ShotMap(window: frame, display: display.frame, backing: CGFloat(filter.pointPixelScale), crop: crop)
+                guard map.region.width >= 1, map.region.height >= 1 else { throw Failure("That part of the window is not visible any more.") }
+                let config = SCStreamConfiguration()
+                config.sourceRect = map.region.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+                config.width = Int(map.pixels.width)
+                config.height = Int(map.pixels.height)
+                config.showsCursor = false
+                config.colorSpaceName = CGColorSpace.sRGB  // so a colour is the same number in every picture
+                result = .success(try await use(map, filter, config))
+            } catch { result = .failure(error) }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 8) == .success else { throw Failure("The screenshot took too long.") }
+        return try result.get()
     }
 
     /// The element that receives typing, as the whole system sees it.

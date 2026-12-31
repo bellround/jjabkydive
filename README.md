@@ -1,10 +1,8 @@
 # jjabkydive
 
-> **현재 소스의 macOS 제한:** 기본판과 Mathbong판 모두 새 AI 요청과 일시 정지한 작업의 재개를 잠갔다. 작업 기록·화면 그리기·로컬 설정과 작업 중지는 사용할 수 있다. 모델·게임 모드 선택은 설정만 저장한다. 권한을 허용하거나 같은 빌드를 다시 실행해도 잠금은 풀리지 않는다.
+> **주의:** 이 앱은 화면 정보를 AI 제공자에게 보내고 다른 앱을 조작할 수 있다. 화면에 숨은 지시에 속을 수 있으므로, 사용 전 승인 설정에서 **모든 동작마다**를 권장한다. Windows에서는 입력창을 우클릭하면 승인 메뉴가 나온다.
 
-> **주의:** AI 요청을 지원하는 빌드는 화면 정보를 AI 제공자에게 보내고 다른 앱을 조작할 수 있다. 화면에 숨은 지시에 속을 수 있으므로, 사용 전 승인 설정에서 **모든 동작마다**를 권장한다. Windows에서는 입력창을 우클릭하면 승인 메뉴가 나온다.
-
-지금 보고 있는 화면에서 바로 AI에게 일을 시키는 개인용 앱. 맥용이고, [Windows용](#windows)도 있다. Windows 설명이 따로 없는 곳은 맥 기준이다. AI 요청이 허용된 빌드에서는 오른쪽 위 입력창으로 현재 앱에 관해 묻거나 클릭·입력을 요청할 수 있다.
+지금 보고 있는 화면에서 바로 AI에게 일을 시키는 개인용 앱. 맥용이고, [Windows용](#windows)도 있다. Windows 설명이 따로 없는 곳은 맥 기준이다. 오른쪽 위 입력창으로 현재 앱에 관해 묻거나 클릭·입력을 요청할 수 있다.
 
 기본 빌드(`build.sh`)는 API 키를 쓰지 않는다. 이 맥에 로그인된 Claude Code의 요금제 한도를 쓰며, Claude Code와 한도를 나눠 쓴다. 본인만 사용할 것. 내 로그인으로 다른 사람에게 제공하는 것은 [허용되지 않는다](https://code.claude.com/docs/en/legal-and-compliance).
 
@@ -15,7 +13,7 @@
 open build/Jjabkydive-Mathbong.app
 ```
 
-이 버전은 AI 요청이 허용된 빌드에서 Claude 로그인 대신 Mathbong API를 쓴다. **이때 질문과 화면 정보(스크린샷 포함)는 `https://llm.mathbong.com/v1`로 전송된다.** 연결할 때 `MATHBONG_API_KEY` 또는 `~/.config/opencode/opencode.jsonc`나 `opencode.json`의 `provider.mathbong.options.apiKey`를 읽는다. 키를 앱에 넣지 않는다. 기본 모델은 `codex-gpt-6.3-astra`이며 앱 실행 환경의 `MATHBONG_MODEL`로 바꿀 수 있다. Claude 전용 웹 검색과 구독 한도 표시는 지원하지 않는다.
+이 버전은 Claude 로그인 대신 Mathbong API를 쓴다. **이때 질문과 화면 정보(스크린샷 포함)는 `https://llm.mathbong.com/v1`로 전송된다.** 연결할 때 `MATHBONG_API_KEY` 또는 `~/.config/opencode/opencode.jsonc`나 `opencode.json`의 `provider.mathbong.options.apiKey`를 읽는다. 키를 앱에 넣지 않는다. 기본 모델은 `codex-gpt-6.3-astra`이며 앱 실행 환경의 `MATHBONG_MODEL`로 바꿀 수 있다. 같은 opencode 설정의 `provider.mathbong.models`에 적힌 모델도 목록에 나온다. Claude 전용 웹 검색과 구독 한도 표시는 지원하지 않는다.
 
 입력창은 `⌃⌥⇧Space`(대체 `⌃⌥Space`), 화면 그리기는 `⌃⌥⇧D`로 연다. 메뉴나 `/`로 모델을 선택하면 다음 실행에도 기억하며 `MATHBONG_MODEL`보다 우선한다. 게임 모드는 `/게임`으로 따로 켜고 끈다.
 
@@ -33,7 +31,7 @@ open build/Jjabkydive.app
 
 소스 수정만으로 기존 `.app`이 바뀌지는 않는다. 다시 실행하면 선택한 앱 복사본을 그대로 연다. macOS 상태 메뉴는 해당 번들의 실행 파일과 `agent.py`만 시작 시점과 비교하며, 저장소나 다른 설치본이 최신인지는 확인하지 않는다.
 
-AI 요청을 허용하는 빌드에서 화면 읽기와 조작을 쓰려면 시스템 설정 > 개인정보 보호 및 보안에서 아래 권한을 허용한다. 현재 macOS 잠금과는 별개다.
+화면 읽기와 조작을 쓰려면 시스템 설정 > 개인정보 보호 및 보안에서 아래 권한을 허용한다.
 
 - **손쉬운 사용**: 화면 글자 읽기, 클릭, 입력, `Esc` 중지
 - **화면 및 시스템 오디오 녹음**: 스크린샷(오디오는 쓰지 않음)

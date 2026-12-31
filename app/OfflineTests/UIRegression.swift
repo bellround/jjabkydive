@@ -135,55 +135,11 @@ enum UIRegression {
         precondition(!job.permits("look", task: 7) && !TaskUI.allowsOutbound("resume"))
     }
 
-    static func askLock() throws {
-        precondition(TaskUI.askLocked && !TaskUI.allowsOutbound("ask"))
-        let job = TaskUI(id: 42, focused: false)
-        let plain = job.ask("질문", mode: "once", fields: [:], screen: nil)!
-        var timed = job.ask("wait@500", mode: "once", fields: ["model": "offline"], screen: "fixture",
-                            capture: ["id": "test"], app: "test", window: "test", circled: ["image": "fixture"])!
-        timed["timingProfile"] = ["version": 1, "wait": true]
-        var fallback = timed
-        fallback.removeValue(forKey: "timingProfile")
-
-        var launches = 0, serialized = 0, enqueues = 0, writes = 0
-        var pending: [[String: Any]] = []
-        func send(_ message: [String: Any], prepared: Bool) throws {
-            try TaskUI.requireOutbound(prepared ? "ask" : message["type"] as? String)
-            launches += 1
-            _ = try JSONSerialization.data(withJSONObject: message)
-            serialized += 1
-            enqueues += 1
-            writes += 1
-        }
-        func rejected(_ body: () throws -> Void) throws {
-            do { try body(); preconditionFailure("locked request admitted") }
-            catch TaskUI.OutboundError.locked {}
-        }
-        var handshake = TimingHandshake()
-        handshake.start(generation: 1, nonce: "late", now: 0)
-        for message in [plain, timed, fallback] {
-            try rejected {
-                try TaskUI.requireOutbound("ask")
-                pending.append(message)
-            }
-            try rejected { try send(message, prepared: false) }
-            try rejected { try send(message, prepared: true) }
-        }
-        func settle() throws {
-            precondition(pending.isEmpty)
-            for message in pending { try send(message, prepared: true) }
-            precondition(launches == 0 && serialized == 0 && enqueues == 0 && writes == 0)
-        }
-        handshake.expire(now: 500_000_000)
-        try settle()
-        let ack: [String: Any] = ["type": "timing_hello_ack", "nonce": "late", "handshakeVersion": 1, "timingProfileVersion": 1]
-        precondition(!handshake.receive(ack, generation: 1, now: 500_000_001))
-        try settle()
-        handshake.start(generation: 2, nonce: "late", now: 600_000_000)
-        precondition(handshake.receive(ack, generation: 2, now: 600_000_001))
-        try settle()
-        try send(["type": "stop", "task": 42], prepared: false)
-        precondition(enqueues == 1 && writes == 1)
+    static func outboundPolicy() throws {
+        precondition(TaskUI.allowsOutbound("ask") && TaskUI.allowsOutbound("stop") && !TaskUI.allowsOutbound(nil))
+        try TaskUI.requireOutbound("ask")
+        do { try TaskUI.requireOutbound("resume"); preconditionFailure("resume admitted") }
+        catch TaskUI.OutboundError.locked {}
     }
 
     // Protocol-only fixture below the outbound policy; does not model admission.
@@ -470,20 +426,19 @@ enum UIRegression {
         precondition(DraftAction.suggestion(job: nil) == .choose)
     }
 
-    static func lockedEditor() {
+    static func editorRoutes() {
         let commands = ["/설정", "/기록", "/게임", "/새대화"]
         for draft in ["/private-note", "/기", "/", "/없음"] {
             precondition(DraftRoute.classify(draft, commands: commands) == .help)
             precondition(DraftRoute.classify(draft, commands: commands, dismissed: true) == .stale)
             precondition(DraftRoute.classify(draft, commands: commands, marked: true) == .stale)
         }
-        for text in ["/새대화", "안녕하세요", "한글 조합 중", "/Users/me", "/기록 열어"] {
+        for text in ["안녕하세요", "한글 조합 중", "/Users/me", "/기록 열어"] {
             for marked in [true, false] {
-                precondition(DraftRoute.classify(text, commands: commands, marked: marked) == .locked)
+                precondition(DraftRoute.classify(text, commands: commands, marked: marked) == .ask)
             }
         }
-        precondition(DraftRoute.classify("/새대화", commands: []) == .locked)
-        for name in ["/기록", "/설정", "/게임"] {
+        for name in ["/기록", "/설정", "/게임", "/새대화"] {
             precondition(DraftRoute.classify(name, commands: commands) == .local)
             precondition(DraftRoute.classify(name, commands: commands, dismissed: true) == .stale)
             precondition(DraftRoute.classify(name, commands: commands, marked: true) == .stale)
@@ -494,7 +449,7 @@ enum UIRegression {
                                  source: source, draft: "/기", editor: editor, dismissed: dismissed,
                                  marked: marked, revision: revision, current: 2)
         }
-        precondition(choose() == .local && choose("/새대화") == .locked)
+        precondition(choose() == .local && choose("/새대화") == .local)
         precondition(choose("/private-note") == .stale && choose("/게임") == .stale)
         precondition(choose(source: "/") == .stale && choose(editor: "다른 내용") == .stale)
         precondition(choose(dismissed: true) == .stale && choose(marked: true) == .stale && choose(revision: 1) == .stale)
@@ -543,33 +498,24 @@ enum UIRegression {
         }
     }
 
-    static func lockedLabels() {
-        for first in [false, true] {
-            precondition(!RequestLabels.prompt(drawing: first).contains("물어봐"))
-            for second in [false, true] {
-                for focused in [false, true] {
-                    let status = RequestLabels.status(connected: first, game: second, focused: focused)
-                    precondition(status == "AI 요청 일시 중단 · 게임 입력 사용 불가")
-                }
-                let permissions = RequestLabels.permissions(accessibility: first, capture: second)
-                precondition(permissions == "손쉬운 사용 \(first ? "허용" : "미허용") · 화면 녹음 \(second ? "허용" : "미허용")")
-                let notice = RequestLabels.onboarding(accessibility: first, capture: second, app: "Test")
-                precondition((notice == nil) == second)
-                if let notice {
-                    precondition(notice.contains("AI 요청은 일시 중단") && notice.contains("대비") && !notice.contains("다시 실행"))
-                }
-            }
+    static func requestLabels() {
+        precondition(RequestLabels.prompt(drawing: false) == "무엇을 도와줄까?" && RequestLabels.prompt(drawing: true).contains("물어봐"))
+        precondition(RequestLabels.status(connected: true, game: true, focused: false) == "에이전트 연결됨 · 게임 입력 켜짐")
+        precondition(RequestLabels.status(connected: true, game: true, focused: true).contains("게임 입력 꺼짐"))
+        precondition(RequestLabels.onboarding(accessibility: true, capture: true, app: "Test") == nil)
+        for (accessibility, capture) in [(false, true), (true, false), (false, false)] {
+            precondition(RequestLabels.onboarding(accessibility: accessibility, capture: capture, app: "Test")?.contains("Test") == true)
         }
-        for label in ["모델", "게임 모드", "승인"] { precondition(RequestLabels.preference(label).contains("설정만 저장")) }
+        precondition(RequestLabels.preference("모델") == "모델")
     }
 
     static func main() throws {
-        lockedEditor()
+        editorRoutes()
         dismissedCommands()
-        lockedLabels()
+        requestLabels()
         try stdoutEOF()
         try stalledWriter()
-        try askLock()
+        try outboundPolicy()
         timingHandshakeAndPendingAsk()
         fakeProcessDelivery()
         timingUnknownAndBundleStatus()

@@ -1,6 +1,5 @@
 import AppKit
 import CoreMedia
-import Darwin
 @preconcurrency import ScreenCaptureKit
 import VideoToolbox
 
@@ -153,124 +152,56 @@ struct Reflex {
     }
 }
 
-/// Keeps the newest usable picture and the last evidence that it is still current.
-private final class GameView: NSObject, SCStreamOutput, SCStreamDelegate {
-    typealias Freshness = GameFrameFreshness<CVPixelBuffer>
-
+/// Keeps the newest picture of the game.
+final class GameView: NSObject, SCStreamOutput {
     private let lock = NSLock()
-    // SCStreamFrameInfo.displayTime is mach absolute time (SDK SCStream.h), not wall time
-    // or callback time. An old sample delivered from a backed-up queue cannot renew the lease.
-    private static let startupGrace = CMClockConvertHostTimeToSystemUnits(CMTime(value: 2, timescale: 1))
-    private static let lifetime = CMClockConvertHostTimeToSystemUnits(CMTime(value: 1, timescale: 2))
-    private lazy var freshness = Freshness(startedAt: mach_absolute_time(), startupGrace: Self.startupGrace, lifetime: Self.lifetime)
-
-    private func withFreshness<T>(_ body: (inout Freshness) -> T) -> T {
-        lock.lock(); defer { lock.unlock() }
-        return body(&freshness)
-    }
-
-    func state(for decision: Freshness.Snapshot? = nil) -> Freshness.State {
-        withFreshness { $0.state(at: mach_absolute_time(), decision: decision) }
-    }
-
-    private func receive(_ delivery: Freshness.Delivery, displayedAt: UInt64? = nil) {
-        withFreshness { $0.receive(delivery, displayedAt: displayedAt, at: mach_absolute_time()) }
-    }
+    private var newest: CVPixelBuffer?
+    var latest: CVPixelBuffer? { lock.lock(); defer { lock.unlock() }; return newest }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen else { return }
-        let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
-        guard let raw = info?[.status] as? Int, let status = SCFrameStatus(rawValue: raw) else {
-            return receive(.unavailable(.invalid))
-        }
-        let displayTime = info?[.displayTime] as? UInt64
-        switch status {
-        case .stopped: receive(.unavailable(.stopped))
-        case .blank: receive(.unavailable(.blank))
-        case .suspended: receive(.unavailable(.suspended))
-        case .idle:
-            // An idle sample need not carry an image, but it must be a valid, timed delivery.
-            receive(sample.isValid ? .idle : .unavailable(.invalid), displayedAt: displayTime)
-        case .started, .complete:
-            guard sample.isValid, CMSampleBufferDataIsReady(sample), let buffer = sample.imageBuffer,
-                  CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-                  CVPixelBufferGetWidth(buffer) > 0, CVPixelBufferGetHeight(buffer) > 0,
-                  CVPixelBufferGetBytesPerRow(buffer) / 4 >= CVPixelBufferGetWidth(buffer) else {
-                return receive(.unavailable(.invalid))
-            }
-            receive(.picture(buffer), displayedAt: displayTime)
-        @unknown default: receive(.unavailable(.invalid))
-        }
+        guard let buffer = sample.imageBuffer else { return }  // nothing changed on the screen
+        lock.lock()
+        newest = buffer
+        lock.unlock()
     }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) { receive(.unavailable(.stopped)) }
 }
 
 /// Runs the rules until they are replaced, `until` comes true, something is wrong, or nobody has watched for a minute.
 final class Player: @unchecked Sendable {  // everything shared is behind the lock
-    private struct Halted: Error {}
     private let lock = NSLock(), done = DispatchSemaphore(value: 0)
     private var reflex: Reflex
     private var halted = false, _ended = "", frames: [CGImage] = [], count = 0
     private let began = Date()
     private var moved = Date(), watched = Date()
     private let view = GameView()
-    private let inputEnded: () -> String?
-    private let finishInput: (String) -> Void
+    private var stream: SCStream?
 
-    init(_ reflex: Reflex, inputEnded: @escaping () -> String?, finishInput: @escaping (String) -> Void) {
-        self.reflex = reflex
-        self.inputEnded = inputEnded
-        self.finishInput = finishInput
-    }
+    init(_ reflex: Reflex) { self.reflex = reflex }
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
-    var ended: String {
-        if let reason = inputEnded(), !reason.isEmpty { return "The rules stopped: " + reason }
-        return locked { _ended }
-    }
+    var ended: String { locked { _ended } }
 
     func start(_ filter: SCContentFilter, _ config: SCStreamConfiguration, first: [String], wrap: @escaping (() throws -> Void) throws -> Void,
-               act: @escaping (Reflex.Does, () -> Bool) throws -> Void, guarded: @escaping () throws -> Void,
-               permitted: @escaping () -> Bool, inFront: @escaping () -> Bool) async throws {
-        try Task.checkCancellation()
+               act: @escaping (Reflex.Does) throws -> Void, guarded: @escaping () throws -> Void) async throws {
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        let stream = SCStream(filter: filter, configuration: config, delegate: view)
+        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         try stream.addStreamOutput(view, type: .screen, sampleHandlerQueue: DispatchQueue(label: "game", qos: .userInteractive))
         try await stream.startCapture()
-        if Task.isCancelled {
-            try? await stream.stopCapture()
-            throw CancellationError()
-        }
-        let watchdog = GameWatchdog(active: { [inputEnded] in inputEnded() == nil }, localLoss: { [view] in
-            guard permitted() else { return "Game input permission expired." }
-            if case .lost(let reason) = view.state() { return Self.captureLoss(reason) }
-            return nil
-        }, frontLoss: { inFront() ? nil : GameWindow.lost.text }, stop: finishInput)
+        self.stream = stream
         Thread { [self] in
             do {
-                defer { finishInput(""); watchdog.cancel() }
-                // Neither the caller's wrapper nor the first key sequence runs without a picture.
-                try awaitPicture()
                 try wrap {
-                    // Release before the wrapper's keyboard-layout restoration,
-                    // which can wait on Main. Never synthesize ups from rule state.
-                    defer { finishInput("") }
                     for key in first {
-                        let decision = try livePicture()
-                        try Self.withFrame(decision.picture) { _ in }  // prove the startup picture is readable, too
-                        try withGameEffectChecks({ _ = try livePicture(for: decision) }, guarded: guarded) {
-                            try act(.down(key), { self.liveForPost(decision) })
-                            Thread.sleep(forTimeInterval: 0.04)
-                            try act(.up(key), { true })
-                        }
+                        try guarded()
+                        try act(.down(key))
+                        Thread.sleep(forTimeInterval: 0.04)
+                        try act(.up(key))
                         Thread.sleep(forTimeInterval: 0.04)
                     }
+                    defer { for one in locked({ reflex.release() }) { try? act(one) } }  // whatever happens, no key stays down
                     try loop(act, guarded)
                 }
-            } catch is Halted {
-                // Explicit stop or replacement, rather than a capture or rule error.
             } catch {
                 locked { _ended = "The rules stopped: " + ((error as? Failure)?.text ?? error.localizedDescription) }
             }
@@ -279,96 +210,33 @@ final class Player: @unchecked Sendable {  // everything shared is behind the lo
         }.start()
     }
 
-    private func captureState(for decision: GameView.Freshness.Snapshot? = nil) throws -> GameView.Freshness.State {
-        let state = view.state(for: decision)
-        guard !locked({ halted }) else { throw Halted() }
-        if let reason = inputEnded() {
-            if reason.isEmpty { throw Halted() }
-            throw Failure(reason)
-        }
-        if case .lost(let reason) = state { throw Failure(Self.captureLoss(reason)) }
-        return state
-    }
-
-    /// Inside the short effect fence. Uses the capture lease, never a frame
-    /// read or a Player lock; the caller separately fences input permission.
-    private func liveForPost(_ decision: GameView.Freshness.Snapshot) -> Bool {
-        if case .live = view.state(for: decision) { return true }
-        return false
-    }
-
-    private static func captureLoss(_ reason: GameView.Freshness.Loss) -> String {
-        switch reason {
-        case .noInitialFrame: return "Capture did not deliver a usable first picture."
-        case .stalled: return "Capture stopped delivering fresh pictures."
-        case .invalid: return "Capture reported an invalid picture."
-        case .blank: return "Capture went blank."
-        case .suspended: return "Capture was suspended."
-        case .stopped: return "The capture stream stopped."
-        case .oldDecision: return "The picture used to choose an action expired before it could be sent."
-        }
-    }
-
-    private func awaitPicture() throws {
-        while true {
-            if case .live(let snapshot) = try captureState() {
-                try Self.withFrame(snapshot.picture) { _ in }
-                _ = try livePicture(for: snapshot)
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.016)
-        }
-    }
-
-    private func livePicture(for decision: GameView.Freshness.Snapshot? = nil) throws -> GameView.Freshness.Snapshot {
-        guard case .live(let snapshot) = try captureState(for: decision) else {
-            throw Failure("Capture has no usable picture.")
-        }
-        return snapshot
-    }
-
-    private static func withFrame<T>(_ buffer: CVPixelBuffer, _ body: (Frame) throws -> T) throws -> T {
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
-            throw Failure("The picture could not be read.")
-        }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw Failure("The picture could not be read.") }
-        return try body(Frame(base: base.assumingMemoryBound(to: UInt8.self), stride: CVPixelBufferGetBytesPerRow(buffer),
-                              width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)))
-    }
-
-    private func loop(_ act: (Reflex.Does, () -> Bool) throws -> Void, _ guarded: () throws -> Void) throws {
+    private func loop(_ act: (Reflex.Does) throws -> Void, _ guarded: () throws -> Void) throws {
         var before: [UInt8] = [], kept = Date.distantPast
-        while true {
-            _ = try livePicture()
+        while !locked({ halted }) {
             try guarded()
-            let decision = try livePicture()
             let now = Date()
-            let (does, over, sample) = try Self.withFrame(decision.picture) { frame in
+            if let buffer = view.latest {
+                CVPixelBufferLockBaseAddress(buffer, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+                guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw Failure("The picture could not be read.") }
+                let frame = Frame(base: base.assumingMemoryBound(to: UInt8.self), stride: CVPixelBufferGetBytesPerRow(buffer),
+                                  width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
                 let (does, over) = locked { reflex.step(frame, now.timeIntervalSince(began)) }
-                return (does, over, Self.sample(frame))
-            }
-            for one in does {
-                if case .up = one { try act(one, { true }) }  // release must not depend on capture or on a guard
-                else {
-                    try withGameEffectChecks({ _ = try livePicture(for: decision) }, guarded: guarded) {
-                        try act(one, { self.liveForPost(decision) })
-                    }
+                for one in does { try act(one) }
+                let sample = Self.sample(frame), changed = sample != before
+                before = sample
+                locked {
+                    count += 1
+                    if changed { moved = now }
                 }
+                if now.timeIntervalSince(kept) > 0.2, now.timeIntervalSince(moved) < 0.3 {  // the film ends where the round ended
+                    kept = now
+                    var image: CGImage?
+                    VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
+                    if let image { locked { frames = frames.suffix(5) + [image] } }
+                }
+                if over { return locked { _ended = "`until` came true, so the rules stopped." } }
             }
-            let changed = sample != before
-            before = sample
-            locked {
-                count += 1
-                if changed { moved = now }
-            }
-            if now.timeIntervalSince(kept) > 0.2, now.timeIntervalSince(moved) < 0.3 {  // the film ends where the round ended
-                kept = now
-                var image: CGImage?
-                VTCreateCGImageFromCVPixelBuffer(decision.picture, options: nil, imageOut: &image)
-                if let image { locked { frames = frames.suffix(5) + [image] } }
-            }
-            if over { return locked { _ended = "`until` came true, so the rules stopped." } }
             if now.timeIntervalSince(locked { watched }) > 60 { return locked { _ended = "Nobody watched for a minute, so the rules stopped." } }
             Thread.sleep(forTimeInterval: max(0.001, 0.016 - Date().timeIntervalSince(now)))
         }
@@ -385,7 +253,6 @@ final class Player: @unchecked Sendable {  // everything shared is behind the lo
     }
 
     func stop() {
-        finishInput("")
         locked { halted = true }
         _ = done.wait(timeout: .now() + 3)
     }
@@ -394,22 +261,15 @@ final class Player: @unchecked Sendable {  // everything shared is behind the lo
         let start = Date()
         while Date().timeIntervalSince(start) < seconds, ended.isEmpty {
             try check()
-            if case .lost = view.state() { break }
             Thread.sleep(forTimeInterval: 0.03)
-            if locked({ count > 0 && min(Date().timeIntervalSince(moved), Date().timeIntervalSince(start)) > 1.5 }) { break }
+            if min(Date().timeIntervalSince(locked { moved }), Date().timeIntervalSince(start)) > 1.5 { break }
         }
         let now = Date()
-        let capture = view.state()
-        let status = ended
         return locked {
             watched = now
             let still = now.timeIntervalSince(moved), all = now.timeIntervalSince(began)
-            let head: String
-            if !status.isEmpty { head = status }
-            else if case .lost(let reason) = capture { head = Self.captureLoss(reason) }
-            else if count == 0 { head = "Waiting for the rules to process the first picture." }
-            else if still > 1.2 { head = String(format: "Nothing has moved for %.1f s: the round is probably over. The rules are still on.", still) }
-            else { head = "Still playing by your rules." }
+            let head = !_ended.isEmpty ? _ended : still > 1.2
+                ? String(format: "Nothing has moved for %.1f s: the round is probably over. The rules are still on.", still) : "Still playing by your rules."
             let text = head + String(format: " %.1f s, %.0f frames a second.\n", all, Double(count) / max(0.1, all)) + reflex.report(all)
             return (text + "\nThe picture is a film of the last moments, oldest first, half size.", Self.film(frames))
         }

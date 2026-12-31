@@ -46,20 +46,11 @@ final class Safety {
     private var revision = 0
     private var targetEpoch = 0
     private var _task = 0, _running = false, _needsLook = false, _lastInput = Date.distantPast, _target: pid_t?, _menuOpen = false
-    final class ResumePermit {
-        fileprivate let task, revision, epoch, scope: Int
-        fileprivate let pid: pid_t
-        fileprivate init(task: Int, revision: Int, epoch: Int, scope: Int, pid: pid_t) {
-            self.task = task; self.revision = revision; self.epoch = epoch; self.scope = scope; self.pid = pid
-        }
-    }
-    private enum ResumePhase { case reserved, reading, publishing, published, spent }
-    private var resume: (permit: ResumePermit, phase: ResumePhase)?
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
     /// Before the first reading for a new task. Stepping in after this counts, even before `begin`.
-    func prepare() { locked { _needsLook = false; paused = false; draft = false; externalDraft = false; resume = nil; revision += 1 } }
+    func prepare() { locked { _needsLook = false; paused = false; draft = false; externalDraft = false; revision += 1 } }
     func begin(_ task: Int) { locked { _task = task; _running = true } }
     func block() { locked { _running = false; revision += 1 } }
     func allows(_ task: Int) -> Bool { locked { _running && _task == task } }
@@ -69,9 +60,8 @@ final class Safety {
 
     @discardableResult func setPaused(_ value: Bool, task: Int) -> Bool {
         locked {
-            guard _running, _task == task, value || (!draft && resume == nil) else { return false }
+            guard _running, _task == task, value || !draft else { return false }
             if value != paused || externalDraft { revision += 1; _needsLook = true }
-            if value, resume != nil { resume?.phase = .spent }
             paused = value
             if !value { externalDraft = false }
             return true
@@ -111,10 +101,7 @@ final class Safety {
     var needsLook: Bool { locked { _needsLook } }
     var quiet: Bool { locked { Date().timeIntervalSince(_lastInput) > 0.7 } }
     /// Our own menu holds the approval setting, so no key or click of Claude may land in it.
-    var menuOpen: Bool {
-        get { locked { _menuOpen } }
-        set { locked { if newValue, resume != nil { resume?.phase = .spent }; _menuOpen = newValue } }
-    }
+    var menuOpen: Bool { get { locked { _menuOpen } } set { locked { _menuOpen = newValue } } }
     /// The app Claude works in. What the user does in other apps does not matter.
     var target: pid_t? {
         get { locked { _target } }
@@ -140,82 +127,6 @@ final class Safety {
             return true
         }
     }
-
-    /// Explicit resume intent, not an action permission. One read per paused
-    /// revision; a failed read or send cannot implicitly grant a retry.
-    func reserveResume(task: Int, pid: pid_t, epoch: Int, scope: Int) -> ResumePermit? {
-        locked {
-            guard _running, _task == task, paused, !draft, !_menuOpen, _target == pid, targetEpoch == epoch,
-                  resume?.permit.revision != revision else { return nil }
-            let permit = ResumePermit(task: task, revision: revision, epoch: epoch, scope: scope, pid: pid)
-            resume = (permit, .reserved)
-            return permit
-        }
-    }
-
-    private func matchesResume(_ permit: ResumePermit) -> Bool { // under lock
-        _running && _task == permit.task && paused && !draft && !_menuOpen && _target == permit.pid
-            && revision == permit.revision && targetEpoch == permit.epoch && resume?.permit === permit
-    }
-
-    private func advance(_ permit: ResumePermit, from: ResumePhase, to: ResumePhase) -> Bool {
-        locked {
-            guard matchesResume(permit), resume?.phase == from else { return false }
-            resume?.phase = to
-            return true
-        }
-    }
-
-    func beginResume(_ permit: ResumePermit) -> Bool { advance(permit, from: .reserved, to: .reading) }
-    func beginResumePublication(_ permit: ResumePermit) -> Bool { advance(permit, from: .reading, to: .publishing) }
-    func endResumePublication(_ permit: ResumePermit) -> Bool { advance(permit, from: .publishing, to: .published) }
-    fileprivate func resumeCurrent(_ permit: ResumePermit) -> Bool {
-        locked { matchesResume(permit) && resume?.phase != .spent }
-    }
-    fileprivate func resumePublishing(_ permit: ResumePermit) -> Bool {
-        locked { matchesResume(permit) && resume?.phase == .publishing }
-    }
-    func cancelResume(_ permit: ResumePermit) { locked { if resume?.permit === permit { resume?.phase = .spent } } }
-
-    /// Fence the initial resume frame before the strict read, while the exact
-    /// permit remains reserved. Only a bounded nonblocking writer attempt is
-    /// allowed: native -> writer lock order, with no AX, dispatch, waiting or
-    /// re-entry into Safety. This neither advances the permit nor opens actions.
-    @discardableResult func publishReservedResume(_ permit: ResumePermit, task: Int, scope: Int, _ write: () -> Void) -> Bool {
-        locked {
-            guard permit.task == task, permit.scope == scope, matchesResume(permit), resume?.phase == .reserved else { return false }
-            write()
-            return true
-        }
-    }
-
-    /// After off-lock live validation, fence a single bounded nonblocking
-    /// writer attempt against native invalidation. The caller supplies the
-    /// original task and scope generation, not a newly selected scope. Only
-    /// the writer lock may be acquired inside `write` (native -> writer).
-    /// No AX, dispatch, waiting or re-entry into Safety is permitted there.
-    /// This does not complete publication or grant action permission.
-    @discardableResult func publishResume(_ permit: ResumePermit, task: Int, scope: Int, _ write: () -> Void) -> Bool {
-        locked {
-            guard permit.task == task, permit.scope == scope, matchesResume(permit), resume?.phase == .publishing else { return false }
-            write()
-            return true
-        }
-    }
-
-    /// No AX or IPC while holding Safety. Install the already validated cache
-    /// before exposing the new revision to normal effects.
-    func commitResume(_ permit: ResumePermit, install: (Int) -> Bool) -> Bool {
-        locked {
-            guard matchesResume(permit), resume?.phase == .published, install(revision + 1) else { return false }
-            resume = nil
-            revision += 1
-            paused = false
-            externalDraft = false
-            _needsLook = false
-            return true
-        }
-    }
 }
 
 /// Everything Claude can do to the Mac goes through `run`, on one serial queue.
@@ -232,7 +143,6 @@ final class Actions {
     private var focusChanges = 0  // tells two elements with the same name apart
     private var player: Player?
     private var gameWindow: GameWindow?
-    private var requiresGamePin = false
     private var scopeTask: Int?
     private var verifiedDraft: DraftBinding<AXUIElement>?
     private let revisionLock = NSLock()
@@ -249,7 +159,6 @@ final class Actions {
         player = nil
         scopeTask = task
         gameWindow = nil
-        requiresGamePin = game
         seenFocus = nil
         clicked = nil
         describedAway = false
@@ -276,21 +185,7 @@ final class Actions {
                                     "com.todesktop", "com.exafunction.windsurf", "dev.zed", "com.vscodium", "com.apple.dt.xcode"]
 
     func run(_ tool: String, _ args: [String: Any], task: Int, expectedRevision: Int? = nil,
-             submission: SubmissionDispatch? = nil, now: @escaping () -> Int64 = SubmissionDeadline.now,
-             admittedTargetEpoch: Int? = nil, admittedTargetPID: pid_t? = nil) -> [String: Any] {
-        let effect = tool == "game_input" ? GameInputEffect() : nil
-        if tool == "game_input", (admittedTargetEpoch == nil || admittedTargetPID == nil) {
-            return ["ok": false, "text": "Missing admitted game target authority. Do not retry.", "gameInputEffect": GameInputEffect.Status.noPostAttempted.rawValue]
-        }
-        var result = runWithGameEffect(tool, args, task: task, expectedRevision: expectedRevision, submission: submission, now: now, effect: effect,
-                                       admittedTargetEpoch: admittedTargetEpoch, admittedTargetPID: admittedTargetPID)
-        if let effect { result["gameInputEffect"] = effect.status.rawValue }
-        return result
-    }
-
-    private func runWithGameEffect(_ tool: String, _ args: [String: Any], task: Int, expectedRevision: Int?,
-                                  submission: SubmissionDispatch?, now: @escaping () -> Int64,
-                                  effect: GameInputEffect?, admittedTargetEpoch: Int?, admittedTargetPID: pid_t?) -> [String: Any] {
+             submission: SubmissionDispatch? = nil, now: @escaping () -> Int64 = SubmissionDeadline.now) -> [String: Any] {
         if args["_draftToken"] != nil || args["_submitBeforeMs"] != nil {
             let denied: [String: Any] = ["ok": false, "text": "Submission not dispatched. Do not retry.", "submissionDispatch": "not_dispatched"]
             guard let submission, let token = args["_draftToken"] as? String, !token.isEmpty,
@@ -306,17 +201,16 @@ final class Actions {
                 return denied
             }
             guard submission.claim(before: deadline, now: now) else { return denied }
-            var result = runChecked(tool, args, task: task, expectedRevision: revision, effect: effect, admittedTargetEpoch: admittedTargetEpoch, admittedTargetPID: admittedTargetPID) { binding in
+            var result = runChecked(tool, args, task: task, expectedRevision: revision) { binding in
                 try self.submitDraft(plan, args, task, &binding, deadline: deadline, submission: submission, now: now)
             }
             result["submissionDispatch"] = "claimed"
             return result
         }
-        return runChecked(tool, args, task: task, expectedRevision: expectedRevision, effect: effect, admittedTargetEpoch: admittedTargetEpoch, admittedTargetPID: admittedTargetPID, submit: nil)
+        return runChecked(tool, args, task: task, expectedRevision: expectedRevision, submit: nil)
     }
 
     private func runChecked(_ tool: String, _ args: [String: Any], task: Int, expectedRevision: Int?,
-                            effect: GameInputEffect?, admittedTargetEpoch: Int?, admittedTargetPID: pid_t?,
                             submit: ((inout DraftBinding<AXUIElement>) throws -> [String: Any])?) -> [String: Any] {
         do {
             if submit == nil, tool == "look", args["_checkSnapshot"] != nil {
@@ -359,15 +253,11 @@ final class Actions {
             if let keyPlan, keyPlan.steps.isEmpty { return try waitOnly(keyPlan, task, revision) }
             if tool == "game_input" {
                 guard scopeTask == task, let gameWindow else { throw Failure("Game mode requires the original foreground game window.") }
-                guard let epoch = admittedTargetEpoch, let pid = admittedTargetPID, pid == gameWindow.pid,
-                      safety.publishKey(task: task, revision: revision, epoch: epoch, pid: pid, {}) else {
-                    throw Failure("Admitted game target authority is no longer valid. Do not retry.")
-                }
                 let input = try GameInput(args)
                 player?.stop(); player = nil
                 guard DispatchQueue.main.sync(execute: tapWorks) else { throw Failure("Esc-to-stop is unavailable.") }
                 defer { screen.invalidate() }
-                try gameInput(input, window: gameWindow, task: task, effect: effect, epoch: epoch, pid: pid)
+                try gameInput(input, window: gameWindow, task: task)
                 return ["ok": true, "text": "Done."]
             }
             switch tool {
@@ -376,8 +266,14 @@ final class Actions {
                 if args["keep"] as? Bool == true, safety.needsLook { throw Failure("The user stepped in. Call look first.") }
                 return try observationResult(observe(task: task, revision: revision))
             case "screenshot":
-                // General scope does not establish an exact AX-to-CG identity.
-                throw BoundedShot.unavailable
+                forgetAfterIntervention()
+                var part: (Int, CGRect)?
+                if let version = args["version"] as? Int, let x = args["x"] as? Double, let y = args["y"] as? Double,
+                   let width = args["width"] as? Double, let height = args["height"] as? Double {
+                    part = (version, CGRect(x: x, y: y, width: width, height: height))
+                }
+                let shot = try screen.screenshot(part: part)
+                return ["ok": true, "text": shot.text, "image": shot.jpeg]
             case "show":
                 try show(args, task)
                 return ["ok": true, "text": "The circle is on the screen. It goes away when the user clicks or scrolls."]
@@ -401,114 +297,21 @@ final class Actions {
     /// Also used at IPC delivery. No side effects on the observation/action gate.
     func validateSnapshot(_ id: String, task: Int, revision: Int) -> Bool {
         guard safety.permission(task) == revision, !safety.needsLook else { return false }
-        return screen.snapshots.check(id, task: task, revision: revision) { identity, strict in
-            safety.target == identity.pid && (strict?() ?? Screen.matches(identity))
+        return screen.snapshots.check(id, task: task, revision: revision) { identity in
+            safety.target == identity.pid && Screen.matches(identity)
                 && safety.target == identity.pid && safety.permission(task) == revision && !safety.needsLook
         }
     }
 
     func observe(task: Int, revision: Int) throws -> ScreenRead {
-        try observe(task: task, revision: revision, initialEpoch: nil)
-    }
-
-    /// Use this in place of observe for the original task observation only.
-    /// A read with no exact focused-window identity produces no resume anchor.
-    func observeInitial(task: Int, revision: Int) throws -> ScreenRead {
-        guard scopeTask == task else { throw Versions<Node>.stale }
-        return try observe(task: task, revision: revision, initialEpoch: safety.keyboardTargetEpoch)
-    }
-
-    private func observe(task: Int, revision: Int, initialEpoch: Int?) throws -> ScreenRead {
         guard safety.permission(task) == revision else { throw Versions<Node>.stale }
         if safety.needsLook { screen.forget() }
-        let reading = try screen.read(task: task, revision: revision, initialEpoch: initialEpoch)
-        guard initialEpoch.map({ $0 == safety.keyboardTargetEpoch }) ?? true, safety.looked(task, revision: revision) else {
+        let reading = try screen.read(task: task, revision: revision)
+        guard safety.looked(task, revision: revision) else {
             screen.forget()
             throw Versions<Node>.stale
         }
         return reading
-    }
-
-    struct ResumeRead {
-        fileprivate let permit: Safety.ResumePermit
-        fileprivate let staged: Screen.StagedResume
-    }
-
-    func reserveResume(_ anchor: OriginalAXScope) -> Safety.ResumePermit? {
-        safety.reserveResume(task: anchor.task, pid: anchor.pid, epoch: anchor.targetEpoch, scope: anchor.generation)
-    }
-
-    /// Actions.queue. No general look (including snapshot checks), effects, or
-    /// result delivery can be authorized by a resume read permit.
-    func readResume(_ anchor: OriginalAXScope, permit: Safety.ResumePermit) throws -> ResumeRead {
-        guard scopeTask == anchor.task, permit.task == anchor.task, permit.pid == anchor.pid,
-              permit.epoch == anchor.targetEpoch, permit.scope == anchor.generation,
-              safety.beginResume(permit) else { throw StrictAXWalk<AXUIElement>.lost }
-        verifiedDraft = nil
-        seenFocus = nil
-        clicked = nil
-        do {
-            let staged = try screen.readResume(anchor) { [safety] in safety.resumeCurrent(permit) }
-            return ResumeRead(permit: permit, staged: staged)
-        } catch {
-            safety.cancelResume(permit)
-            throw StrictAXWalk<AXUIElement>.lost
-        }
-    }
-
-    /// One attempt to hand the payload to the guarded publisher. For deferred
-    /// transport, enqueue under a revocable ticket; enqueue is NOT publication.
-    /// `current` checks App task/connection state on the calling thread.
-    func beginResumePublication(_ reading: ResumeRead, current: @escaping () -> Bool,
-                                submit: ([String: Any]) -> Bool) -> Bool {
-        let permit = reading.permit
-        guard safety.beginResumePublication(permit) else { return false }
-        guard validateResumePublication(reading, current: current),
-              safety.resumePublishing(permit), current(), submit(Screen.resumePayload(reading.staged)) else {
-            safety.cancelResume(permit)
-            return false
-        }
-        return true
-    }
-
-    /// Recheck at the actual publication boundary as well if submit deferred
-    /// the write. No locks may be held across AX (which can also consult main).
-    func validateResumePublication(_ reading: ResumeRead, current: @escaping () -> Bool) -> Bool {
-        let permit = reading.permit
-        guard safety.resumePublishing(permit) else { return false }
-        let valid = { [safety] in safety.resumePublishing(permit) && current() }
-        guard screen.validateResume(reading.staged, current: valid), valid() else {
-            safety.cancelResume(permit)
-            return false
-        }
-        return true
-    }
-
-    /// Fast supplemental check for a transport write fence, AFTER live AX
-    /// validation. This cannot detect native focus changes by itself.
-    func resumePublicationCurrent(_ reading: ResumeRead) -> Bool {
-        safety.resumePublishing(reading.permit) && screen.resumeStageCurrent(reading.staged)
-    }
-
-    /// Only a full one-shot result write counts. Failure/ambiguity never opens
-    /// the effect gate. Drop the staged read on any failed publication.
-    func completeResumePublication(_ reading: ResumeRead, published: Bool) -> Bool {
-        if published, screen.resumeStageCurrent(reading.staged) { return safety.endResumePublication(reading.permit) }
-        safety.cancelResume(reading.permit)
-        return false
-    }
-
-    /// Actions.queue after successful publication only. `current` must be
-    /// queue-safe. On failure keep the task fenced; never replay the result.
-    func commitResume(_ reading: ResumeRead, current: @escaping () -> Bool) -> Bool {
-        let permit = reading.permit
-        let valid = { [safety] in safety.resumeCurrent(permit) && current() }
-        guard screen.validateResume(reading.staged, current: valid), valid(),
-              safety.commitResume(permit, install: { screen.installResume(reading.staged, revision: $0) }) else {
-            safety.cancelResume(permit)
-            return false
-        }
-        return true
     }
 
     private func observationResult(_ reading: ScreenRead) -> [String: Any] {
@@ -1004,46 +807,23 @@ final class Actions {
         }
     }
 
-    private enum GameControl: Hashable { case key(CGKeyCode), button }
-
-    private func gamePermission(_ task: Int, _ revision: Int, _ epoch: Int, _ pid: pid_t) -> () -> Bool {
-        { [safety] in
-            safety.permission(task) == revision && safety.keyboardTargetEpoch == epoch && safety.target == pid && !safety.needsLook
-                && !IsSecureEventInputEnabled()
-        }
-    }
-
-    private func gamePosts<Control>(_ task: Int, _ revision: Int, _ epoch: Int, _ pid: pid_t, effect: GameInputEffect? = nil) -> GamePosts<Control, CGEvent> {
-        GamePosts(send: { [slot = screen.snapshots] event in
-            slot.expire()
-            event.setIntegerValueField(.eventSourceUserData, value: Self.marker)
-            if let effect { effect.attempt { event.post(tap: .cghidEventTap) } }
-            else { event.post(tap: .cghidEventTap) }
-        }, admit: { [safety] effect in
-            safety.publishKey(task: task, revision: revision, epoch: epoch, pid: pid, effect)
-        })
-    }
-
-    private func gameInput(_ input: GameInput, window: GameWindow, task: Int, effect: GameInputEffect?, epoch: Int, pid: pid_t) throws {
-        guard let revision = operationRevision, pid == window.pid, screen.target?.processIdentifier == pid,
+    private func gameInput(_ input: GameInput, window: GameWindow, task: Int) throws {
+        guard let revision = operationRevision, screen.target?.processIdentifier == window.pid,
               let origin = CGEvent(source: nil)?.location else { throw GameWindow.lost }
-        let pairs = try input.holdPairs(from: origin), plan = input.motionPlan()
-        let tracksPointer = input.button != nil || !plan.ticks.isEmpty
-        // All posted deltas have the same sign per axis. Even if slots are
-        // skipped, their accumulated endpoints must stay in this envelope.
-        let end = CGPoint(x: origin.x + CGFloat(input.dx), y: origin.y + CGFloat(input.dy))
-        let points = tracksPointer ? [origin, end, CGPoint(x: origin.x, y: end.y), CGPoint(x: end.x, y: origin.y)] : []
-        let permitted = gamePermission(task, revision, epoch, pid)
-        let safe = { [safety] in permitted() && safety.quiet }
-        func validate(_ targets: [CGPoint]) throws {
+        let (pairs, motion) = try input.events(from: origin)
+        var points: [CGPoint] = input.button == nil && motion == nil ? [] : [origin]
+        if let motion { points.append(motion.location) }
+        let safe = { [safety] in
+            safety.permission(task) == revision && !safety.needsLook && safety.quiet && safety.target == window.pid
+        }
+        func validate() throws {
             guard safe() else { throw GameWindow.lost }
+            try window.validate(points)
             try requireFront()
             try check(task)
-            guard DispatchQueue.main.sync(execute: tapWorks) else { throw GameWindow.lost }
-            try window.validate(targets)
-            guard safe() else { throw GameWindow.lost }
+            guard safe(), DispatchQueue.main.sync(execute: tapWorks) else { throw GameWindow.lost }
         }
-        try validate(points)
+        try validate()
         func preheld() -> Bool {
             for state: CGEventSourceStateID in [.hidSystemState, .combinedSessionState] {
                 if !CGEventSource.flagsState(state).isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl, .maskShift])
@@ -1052,83 +832,33 @@ final class Actions {
             }
             return false
         }
-        guard !preheld() else { throw Failure("Release held controls before game input.") }
-        guard safe(), window.stillFront(points) else { throw GameWindow.lost }
-        let hold: GamePosts<GameControl, CGEvent> = gamePosts(task, revision, epoch, pid, effect: effect)
+        guard !preheld(), safe() else { throw Failure("Release held controls before game input.") }
+        let hold = GameHold { [self] in send($0) }
         defer { hold.finish() }
-        let clock = { DispatchTime.now().uptimeNanoseconds }
-        var run = GameMotionRun(plan, start: clock(), now: clock)
-        let deadline = run.deadline
-        let watchdog = GameWatchdog(active: { hold.end == nil }, localLoss: { safe() ? nil : GameWindow.lost.text },
-                                    frontLoss: { window.stillFront(points) ? nil : GameWindow.lost.text }, stop: hold.finish)
-        defer { watchdog.cancel() }
-        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: DispatchTime(uptimeNanoseconds: deadline)) { [weak hold] in hold?.finish() }
-        do {
-            for (down, up) in pairs {
-                if run.expired { break }
-                let control: GameControl = (down.type == .leftMouseDown || down.type == .rightMouseDown)
-                    ? .button : .key(CGKeyCode(down.getIntegerValueField(.keyboardEventKeycode)))
-                try hold.postValidated(owning: (control, up), validate: { try validate(points) },
-                                       ready: { !IsSecureEventInputEnabled() }, make: { clock() < deadline ? down : nil })
-            }
-            var pointer = origin, first = true
-            var nextProbe = clock() + 30_000_000
-            while !run.expired, hold.end == nil {
-                if let tick = run.preview(), let event = try input.relativeMotion(from: pointer, dx: tick.dx, dy: tick.dy) {
-                    let destination = event.location
-                    // The initial guard already validated the start and the
-                    // envelope. Preserve an immediate first slot for short holds.
-                    if !first || tick.offsetNanoseconds != 0 { try validate([pointer, destination]) }
-                    if try run.post(tick, event: event, on: hold, ready: { !IsSecureEventInputEnabled() }, update: { control, up in
-                        if control == .button { up.location = destination }
-                    }) { pointer = destination }
-                    nextProbe = clock() + 30_000_000
-                } else if clock() >= nextProbe {
-                    try validate(tracksPointer ? [pointer] : [])
-                    nextProbe = clock() + 30_000_000
-                }
-                first = false
-                if !run.expired { Thread.sleep(forTimeInterval: 0.001) }
-            }
-        } catch is GamePosts<GameControl, CGEvent>.Closed {
-            // A watchdog firing at the normal deadline is not a lost window.
-            guard run.expired, hold.end == "" else { throw GameWindow.lost }
-        } catch {
-            hold.finish(GameWindow.lost.text)
-            throw error
+        let deadline = DispatchTime.now() + .milliseconds(input.milliseconds)
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: deadline) { [weak hold] in hold?.finish() }
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+        timer.schedule(deadline: .now() + .milliseconds(5), repeating: .milliseconds(5), leeway: .nanoseconds(0))
+        timer.setEventHandler {
+            if !safe() || !window.stillFront(points) { hold.finish(interrupted: true) }
+        }
+        timer.resume()
+        defer { timer.cancel() }
+        for (down, up) in pairs {
+            guard safe() else { throw GameWindow.lost }
+            try hold.post(down, up: up)
+        }
+        if let motion {
+            guard safe() else { throw GameWindow.lost }
+            try hold.post(motion)
+        }
+        while DispatchTime.now() < deadline {
+            guard !hold.interrupted else { throw GameWindow.lost }
+            try validate()
+            Thread.sleep(forTimeInterval: 0.003)
         }
         hold.finish()
-        guard safe(), hold.end == "", hold.postedCount > 0 else { throw GameWindow.lost }
-    }
-
-    /// Reflex-only cursor handling. The ordinary click helper keeps its legacy
-    /// restore semantics. The generation is the exact player's GamePosts;
-    /// stopping/replacing that player revokes restore even if a guard stalls.
-    private func gameMouseMovementStamp() -> UInt32 {
-        CGEventSource.counterForEventType(.hidSystemState, eventType: .mouseMoved)
-            &+ CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDragged)
-            &+ CGEventSource.counterForEventType(.hidSystemState, eventType: .rightMouseDragged)
-            &+ CGEventSource.counterForEventType(.hidSystemState, eventType: .otherMouseDragged)
-    }
-
-    private func withGameMouse(at point: CGPoint, owner: GamePosts<GameControl, CGEvent>,
-                               _ body: (CGPoint, UInt32) throws -> Void) throws {
-        try requireUncovered(point)
-        let covered = DispatchQueue.main.sync { chatCovers(point) }
-        if covered {
-            DispatchQueue.main.sync { passThrough(true) }
-            Thread.sleep(forTimeInterval: 0.06)
-        }
-        defer {
-            if covered { DispatchQueue.main.sync { passThrough(false) } }
-        }
-        try requireFront()
-        guard !safety.needsLook, owner.end == nil else { throw GameWindow.lost }
-        // HID counters do not include our session-injected move. If any real
-        // motion occurs during the click (even out and back), forgo the warp.
-        let stamp = gameMouseMovementStamp()
-        guard let before = CGEvent(source: nil)?.location, gameMouseMovementStamp() == stamp else { throw GameWindow.lost }
-        try body(before, stamp)
+        guard safe(), !hold.interrupted else { throw GameWindow.lost }
     }
 
     /// Starts new rules, or goes on with the ones it has, and tells after a while how it went.
@@ -1147,22 +877,8 @@ final class Actions {
             let codes = Dictionary(try keys.map { ($0, try Self.keyCode($0)) }) { $1 }
             player?.stop()
             player = nil
-            guard let revision = operationRevision else { throw GameWindow.lost }
-            let target = try screen.requireTarget()
-            // Game tasks retain their original pin. The legacy rules tool can
-            // still start outside game mode, pinned once to its starting window.
-            if requiresGamePin, gameWindow == nil { throw GameWindow.lost }
-            let window = try gameWindow ?? GameWindow(target)
-            guard target.processIdentifier == window.pid else { throw GameWindow.lost }
-            let epoch = safety.keyboardTargetEpoch
-            let permitted = gamePermission(task, revision, epoch, window.pid)
-            let owned: GamePosts<GameControl, CGEvent> = gamePosts(task, revision, epoch, window.pid)
-            var installed = false
-            defer { if !installed { owned.finish(GameWindow.lost.text) } }
             let points = things.compactMap { ($0["at"] ?? $0["not_at"]) as? [Double] }
             player = try screen.filming(args["version"] as? Int ?? 0, points) { [self] map, colors, filter, config in
-                guard permitted(), map.window == window.frame else { throw GameWindow.lost }
-                try window.validate([])
                 var colors = colors[...]
                 let made = try things.map { thing -> Reflex.Thing in
                     let color: [Int]
@@ -1171,68 +887,52 @@ final class Actions {
                     return Reflex.Thing(name: thing["name"] as? String ?? "", color: color, other: thing["not_at"] != nil,
                                         tolerance: Int(thing["tolerance"] as? Double ?? 40), area: thing["area"] as? [Double], around: thing["around"] as? String)
                 }
-                let new = Player(Reflex(things: made, rules: rules, until: args["until"]), inputEnded: { owned.end }, finishInput: owned.finish)
-                var checked: UInt64 = 0  // only used on the player's thread
+                let new = Player(Reflex(things: made, rules: rules, until: args["until"]))
+                guard let revision = safety.permission(task), revision == operationRevision else { throw GameWindow.lost }
+                var owned: [CGKeyCode: CGEvent] = [:]
+                var checked = Date.distantPast  // only used on the player's thread
                 let guarded = { [self] in
-                    guard permitted(), owned.end == nil else { throw GameWindow.lost }
-                    try check(task)
-                    try requireFront()
-                    let now = DispatchTime.now().uptimeNanoseconds
-                    if now - checked > 300_000_000 {  // AX is slower than the foreground poll
-                        try window.validate([])
-                        checked = DispatchTime.now().uptimeNanoseconds
+                    guard safety.permission(task) == revision else { throw GameWindow.lost }
+                    if Date().timeIntervalSince(checked) > 0.3 {  // asking the app takes a moment
+                        guard try screen.window().frame == map.window else { throw Failure("The window has moved. Take a new screenshot.") }
+                        checked = Date()
                     }
-                    guard permitted(), owned.end == nil else { throw GameWindow.lost }
+                    try check(task)
+                    guard !safety.needsLook else { throw Failure("The user stepped in. Call look first.") }
+                    try requireFront()
+                    guard !IsSecureEventInputEnabled() else { throw Failure("A password is being entered.") }
                 }
                 try await new.start(filter, config, first: first, wrap: { [self] body in
                     try guarded()
-                    try typingLatin(Array(codes.values), task, body)
-                }, act: { [self] action, frameLive in
-                    func ready() -> Bool { frameLive() && !IsSecureEventInputEnabled() }
-                    switch action {
+                    try typingLatin(Array(codes.values), task) {
+                        // Reflex can schedule an up and a down in the same frame. If a guard
+                        // throws between them, clean up actual posts, not planned actions.
+                        defer { for up in owned.values { send(up) }; owned.removeAll() }
+                        try body()
+                    }
+                }, act: { [self] in
+                    switch $0 {
                     case .down(let key):
                         // Before every key: the one before, a click or the page itself may have moved the focus.
                         // Many games do not report a focus; then the system's own sign that a password is being entered decides, as for other keys.
                         try requireOwnFocus(secureAllowed: false)
                         try guarded()
                         let code = CGKeyCode(codes[key]!.0)
-                        guard !CGEventSource.keyState(.hidSystemState, key: code),
+                        guard owned[code] == nil, !CGEventSource.keyState(.hidSystemState, key: code),
                               let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                               let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { throw GameWindow.lost }
-                        try window.validate([])
-                        try owned.post(owning: (.key(code), up), ready: ready, make: { down })
+                        try post(down, task)
+                        owned[code] = up
                     case .up(let key):
-                        owned.release(.key(CGKeyCode(codes[key]!.0)))
+                        if let up = owned.removeValue(forKey: CGKeyCode(codes[key]!.0)) { send(up) }
                     case .click(let x, let y):
-                        if let point = map.point(x: x, y: y) {
-                            try withGameMouse(at: point, owner: owned) { before, stamp in
-                                var completed = false
-                                defer { if !completed { owned.finish(GameWindow.lost.text) } }
-                                try guarded()
-                                try window.validate([point])
-                                guard !CGEventSource.buttonState(.hidSystemState, button: .left),
-                                      let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
-                                                         mouseCursorPosition: point, mouseButton: .left) else { throw GameWindow.lost }
-                                let (down, up) = try Self.clickEvents(at: point, button: .left, count: 1)
-                                guard CGEvent(source: nil)?.location == before, gameMouseMovementStamp() == stamp else { throw GameWindow.lost }
-                                try owned.post(ready: ready, make: { move })
-                                guard window.stillFront([point]) else { throw GameWindow.lost }
-                                guard CGEvent(source: nil)?.location == point, gameMouseMovementStamp() == stamp else { throw GameWindow.lost }
-                                try owned.post(owning: (.button, up), ready: ready, make: { down })
-                                Thread.sleep(forTimeInterval: 0.03)
-                                owned.release(.button)
-                                let restore = GameCursorRestore(original: before, owned: point, stamp: stamp)
-                                restore.restore(on: owned, foreground: { window.stillFront([point]) },
-                                                position: { CGEvent(source: nil)?.location },
-                                                movement: gameMouseMovementStamp, warp: { CGWarpMouseCursorPosition($0) })
-                                completed = true
-                            }
-                        }
+                        checked = .distantPast
+                        try guarded()
+                        if let point = map.point(x: x, y: y) { try mouseClick(point, false, task) }
                     }
-                }, guarded: guarded, permitted: permitted, inFront: { window.stillFront([]) })
+                }, guarded: guarded)
                 return new
             }
-            installed = true
         }
         guard let player else { throw Failure("Nothing is being played. Send rules.") }
         let (text, image) = try player.watch(args["seconds"] as? Double ?? 10) { try check(task) }

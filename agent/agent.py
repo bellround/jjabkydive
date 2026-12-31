@@ -150,16 +150,12 @@ if WINDOWS:
 # "Game" in the list of models: this one, with these rules sent along with every message.
 GAME_MODEL = "opus"  # in a simulated Tetris it cleared far more lines per cent than Sonnet, and these rules doubled that again
 GAME_PROMPT = """\
-Game mode: play the game on the user's screen. These rules come first:
-- Keep narration between moves brief. Stop if the outcome or visibility remains uncertain, or if approval is required. Otherwise play until the game is over, the goal is reached or the user stops you. \
+Game mode: play the game on the user's screen, well and without stopping. These rules come first:
+- Say nothing between moves, and never ask whether to go on. Play until the game is over, the goal is reached or the user stops you. \
 Then give the result and score in one short sentence. Do not start another game unless asked, except with `play`: the first rounds teach you, so \
 start again with better rules until a round goes really well, or after 8 rounds.
-- For board games, start with one screenshot of the window and then one of only the board, the next pieces and the score. For known board moves, \
-press_keys or click can use then="screenshot". This does not apply to game_input, play or blocks.
-- For game_input, choose a short safe burst: dx and dy are relative mouse/camera units, not screen coordinates or a guaranteed angle; sensitivity varies. \
-Keys and the optional mouse button are held for duration_ms, then released. Acknowledgement of input is not observed success, and do not assume Minecraft or any game accepts it. \
-game_input has no then parameter: separately observe a fresh screenshot after movement and before choosing another burst when outcome or visibility is uncertain. \
-If the fresh observation does not resolve the uncertainty, stop rather than automatically replaying the input. Do not promise uninterrupted real-time autonomous play.
+- Start with one screenshot of the window and then one of only the board, the next pieces and the score. From then on every call is \
+press_keys or click with then="screenshot".
 - Time runs while you think. If a real-time game has a pause key (usually p or escape) and the board stays visible while paused, press it as \
 the last key of every call and again as the first key of the next one.
 - A real-time game without pause is far too fast for you: use `play`. You write the reflexes, the app plays with them many times a second and \
@@ -167,7 +163,7 @@ goes on while you think. Work like this: one screenshot, one of the part that ma
 with simple rules and `start` for the key that starts the game. It returns when nothing moves any more (the round is over) or after `seconds`. \
 Study the film: what killed you, was the reaction too early, too late, or was the thing not seen at all? The report shows what each thing looked like to the app. \
 Change one or two numbers and play again, in the same call as the restart. Do not think long between rounds; a try tells you more. \
-While a round is going well call `play` with only `seconds` to keep watching, and send better rules if you see a danger; do not assume continuity or success without observation.
+While a round is going well call `play` with only `seconds` to keep watching, and send better rules if you see a danger; they take over without a gap.
 - Tetris and other falling blocks without pause: use `blocks`, not `play` and not your own moves. It reads the board, works out every place and plays by itself. \
 Give the board exactly: the inner edge of the cells, without the frame. If the board it reports does not match the picture, correct the numbers and send it again.
 - Rules for `play`: find obstacles with `not_at` on the empty background and an `area` that leaves out the player, the ground and the score. \
@@ -844,13 +840,11 @@ class Agent:
     capabilities: set = field(default_factory=set)
     focus_only: bool = False
     game: bool = False
-    macos_game_only: bool = False
     paused: asyncio.Event | None = None
     epoch: int = 0
     needs_look: bool = False
     resume_target: tuple | None = None
     resume_challenge: tuple[int, int, str] | None = field(default=None, repr=False)
-    macos_resume: tuple[int, int, str] | None = field(default=None, repr=False)
     intent: str = ''
     body: str = ''
     target: str = ''
@@ -876,7 +870,7 @@ class Agent:
     draft_identity: tuple | None = None
 
     def profile(self):
-        return (self.focus_only, self.game and 'game_input' in self.capabilities and not self.focus_only, self.timing_identity, self.macos_game_only)
+        return (self.focus_only, self.game and 'game_input' in self.capabilities and not self.focus_only, self.timing_identity)
 
     def configure(self, msg):
         timing = msg.get('timingProfile')
@@ -888,10 +882,6 @@ class Agent:
         self.capabilities = {x for x in msg['capabilities'] if isinstance(x, str)} if isinstance(msg.get('capabilities'), list) else set()
         self.focus_only = bool(msg.get('focusOnly'))
         self.game = msg.get('model') == 'game'
-        # Native macOS opt-in on each ask: platform="darwin" and capabilities
-        # includes "macos_game_only". Missing/invalid fields retain legacy tools.
-        self.macos_game_only = (not WINDOWS and msg.get('platform') == 'darwin' and self.game
-                                and 'macos_game_only' in self.capabilities)
         text = plain(msg['text']).casefold()
         # Native beginTask always drops the binding, even in the same window.
         # Carry the replay fence and outcome label, never approval or raw observations.
@@ -906,7 +896,6 @@ class Agent:
         self.window = mask(msg.get('targetPath' if self.focus_only else 'window') or '')
         self.needs_look = False
         self.resume_challenge = None
-        self.macos_resume = None
         self.resume_target = identity(self.window) if self.focus_only else identity(mask(msg.get('app') or ''), self.window)
         continuing = bool(re.search(r'계속|이어서|\b(?:continue|resume)\b', text) or
                           re.fullmatch(r'(진행해줘|다시|응|네)[.! ]*', text) or
@@ -1013,8 +1002,6 @@ class Agent:
             yield
 
     def scope(self, name, args):
-        if self.macos_game_only and name in {'jjabkydive', 'own', 'add_events', 'events'}:
-            raise Refused('Unavailable in macOS game-only mode.')
         if name == 'game_input' and (not self.game or name not in self.capabilities):
             raise Refused('Game mode and native game_input support required.')
         action = args.get('tool') if name == 'describe' else name
@@ -1059,13 +1046,6 @@ class Agent:
         await self.gate()
         if epoch != self.epoch:
             raise Refused('Pause invalidated this request. Recheck the screen.')
-        # No await between checking/consuming the private permit and emitting
-        # the call below. Requests begun before pause cannot acquire it.
-        permit = self.macos_resume
-        if (kind == 'call' and body.get('tool') == 'look' and body.get('args') == {}
-                and self.needs_look and permit and permit[:2] == (self.task, epoch)):
-            body['resume_id'] = permit[2]
-            self.macos_resume = None
         self.next_id += 1
         rid, task = self.next_id, self.task
         future = asyncio.get_running_loop().create_future()
@@ -1654,7 +1634,7 @@ class Agent:
     def screen_tools(self, *, claude=None):
         claude = not MATHBONG if claude is None else claude
 
-        def wrap(run, *, look=False, name=None):
+        def wrap(run, *, look=False):
             async def handler(args):
                 epoch = self.epoch
                 submission_before = self.submission_outcome
@@ -1664,8 +1644,6 @@ class Agent:
                         raise Refused(REFRESH)
                     if self.stopped:
                         raise Refused('The user stopped this task.')
-                    if name:
-                        self.scope(name, {})
                     args = dict(args)
                     has_proof = RESUME_PROOF in args
                     proof = args.pop(RESUME_PROOF, None)
@@ -1731,10 +1709,10 @@ class Agent:
                  schema(changes_only=boolean, cursor={**string, 'description': 'Exact continuation cursor from the latest observation.'}))(wrap(lambda a: self.read('look', a), look=True)),
             tool('wait_for_change', 'Passive text-only wait for a change, default 5000 ms.',
                  schema(timeout_ms={'type': 'integer', 'minimum': 1, 'maximum': 30000}))(wrap(self.wait_for_change)),
-            tool('game_input', 'Game mode only: one bounded input burst. Relative mouse/camera units have variable sensitivity; input acknowledgement does not confirm an in-game effect. No then parameter: use a separate fresh screenshot when uncertain, and stop if uncertainty remains.',
-                 schema(dx={'type': 'integer', 'minimum': -1000, 'maximum': 1000, 'description': 'Relative horizontal mouse units, default 0; not a screen coordinate or guaranteed camera angle.'}, dy={'type': 'integer', 'minimum': -1000, 'maximum': 1000, 'description': 'Relative vertical mouse units, default 0; not a screen coordinate or guaranteed camera angle.'},
-                        button={**string, 'enum': ['left', 'right'], 'description': 'Optional mouse button held during the burst.'}, keys={'type': 'array', 'items': {**string, 'enum': GAME_KEYS}, 'uniqueItems': True, 'description': 'Movement keys held during the burst; default empty.'},
-                        duration_ms={'type': 'integer', 'minimum': 1, 'maximum': 2000, 'description': 'Hold duration in milliseconds, default 100; keys and button are released afterward.'}))(wrap(lambda a: self.act('game_input', a))),
+            tool('game_input', 'Game mode only: relative mouse movement and optional button and held movement keys.',
+                 schema(dx={'type': 'integer', 'minimum': -1000, 'maximum': 1000}, dy={'type': 'integer', 'minimum': -1000, 'maximum': 1000},
+                        button={**string, 'enum': ['left', 'right']}, keys={'type': 'array', 'items': {**string, 'enum': GAME_KEYS}, 'uniqueItems': True},
+                        duration_ms={'type': 'integer', 'minimum': 1, 'maximum': 2000}))(wrap(lambda a: self.act('game_input', a))),
             tool("screenshot", "Picture of the target window, or of a region of an earlier screenshot (version and pixels). "
                  "The whole window is expensive, a small region is cheap.",
                  schema(version=number, x=number, y=number, width=number, height=number))(wrap(lambda a: self.read("screenshot", check_region(a)))),
@@ -1785,7 +1763,7 @@ class Agent:
             tool("add_events", "Add events to the user's calendar directly.",
                  schema(["events"], events={"type": "array", "minItems": 1, "maxItems": 60, "items": schema(
                      ["title", "start", "end"], title=string, start={**string, "description": "local time, 2026-12-24T08:40"}, end=string,
-                     location=string, all_day=boolean)}))(wrap(self.add_events, name='add_events')),
+                     location=string, all_day=boolean)}))(wrap(self.add_events)),
             tool("steps", "Do several clicks, texts and keys in one call, also across screens that open on the way. Each step: click `element` "
                  "or `name` (if given), then type `text`, then run `keys`. Up to 60 steps; stops at the first step that does not work. "
                  + key_timing + " The timing limit is shared across all steps. Do not time a submission key.",
@@ -1803,7 +1781,7 @@ class Agent:
                         stay={**boolean, "description": "with front: leave it there, because the user asked to open or see it"}))(wrap(lambda a: self.act("open_app", a))),
             tool("jjabkydive", "This app itself, the one the user is talking to: open the record of past work (history) or its settings menu "
                  "(menu), put the bar back in its place, or change a setting. A new model or approval mode counts from the next message.",
-                 schema(["do"], do={"type": "string", "enum": list(OWN)}))(wrap(self.own, name='jjabkydive')),
+                 schema(["do"], do={"type": "string", "enum": list(OWN)}))(wrap(self.own)),
             tool("propose_plan", "Declare the apps and risky actions of the task. Asks the user when there are risky ones.",
                  schema(["steps", "apps", "risky"], steps={**string, "description": "one or two short sentences"},
                         apps={"type": "array", "items": string},
@@ -1811,9 +1789,7 @@ class Agent:
                                                                label={**string, "description": "exact name for button, combo for key"})},
                         ))(wrap(self.propose)),
         ]
-        focus, game_input, _, macos_game_only = self.profile()
-        if macos_game_only:
-            tools = [t for t in tools if t.name not in {'jjabkydive', 'add_events'}]
+        focus, game_input, _ = self.profile()
         if not game_input:
             tools = [t for t in tools if t.name != 'game_input']
         if focus:
@@ -1933,20 +1909,6 @@ class Agent:
         if client:
             await client.disconnect()
 
-    async def prepare_ask(self) -> None:
-        await self.halt()
-        if self.focus_only:
-            await self.disconnect()  # do not carry a previous pinned subtree into another task
-
-    def admit_ask(self, msg: dict, acknowledge=None) -> None:
-        """No suspension between admission, acknowledgement and starting the answer."""
-        self.configure(msg)
-        self.mode = msg["approval"] if msg.get("approval") in MODE_PROMPT else "once"
-        self.task, self.stopped, self.plan = msg["task"], False, None
-        if acknowledge is not None:
-            acknowledge()
-        self.running = asyncio.create_task(self.answer(msg))
-
     async def answer(self, msg: dict) -> None:
         task, failure = msg["task"], ""
         said, self.seen, self.region, self.spent, began = [], None, False, {}, time.time()
@@ -1992,7 +1954,7 @@ class Agent:
                 context += "</screen_context>"
             extra = 'Focused subtree only. No images, coordinates, games or app switching.' if self.focus_only else GAME_PROMPT if self.game else ''
             if self.game and 'game_input' in self.capabilities and not self.focus_only:
-                extra += '\nFor supported relative movement and held game controls, use game_input in short safe bursts as described above.'
+                extra += '\nUse game_input for relative movement and held game controls.'
             if self.attempted:
                 extra += f'\nPrevious submission checkpoint: {self.submission_outcome}. Observe only. Never request approval, retype, or submit.'
             elif self.typed and not self.draft_token:
@@ -2073,7 +2035,6 @@ class Agent:
         self.epoch += 1
         self.pages = self.observation = None
         self.resume_challenge = None
-        self.macos_resume = None
         self.draft_token = ''
         self.baseline = self.observed_message_row = None
         self.outside_transcript_keys.clear()
@@ -2106,7 +2067,9 @@ class Agent:
                     self.emit({'type': 'timing_hello_ack', 'handshakeVersion': 1,
                                'nonce': nonce, 'timingProfileVersion': 1})
             case "ask":
-                await self.prepare_ask()
+                await self.halt()
+                if self.focus_only:
+                    await self.disconnect()  # do not carry a previous pinned subtree into another task
                 # The native verifier checks the live scope after halt. Bound it
                 # independently of caller-side deadlines; cancellation propagates.
                 if verify_scope is not None:
@@ -2133,12 +2096,14 @@ class Agent:
                         admitted = False
                     if not admitted:
                         return
-                self.admit_ask(msg)
+                self.configure(msg)
+                self.mode = msg["approval"] if msg.get("approval") in MODE_PROMPT else "once"
+                self.task, self.stopped, self.plan = msg["task"], False, None
+                self.running = asyncio.create_task(self.answer(msg))
             case 'pause' if msg.get('task') == self.task and not self.stopped and not self.paused:
                 self.paused = asyncio.Event()
                 self.epoch += 1
                 self.resume_challenge = None
-                self.macos_resume = None
                 self.plan = None
                 if not self.needs_look and (self.last_screen or self.seen):
                     self.resume_target = observation_target(self.last_screen or self.seen, self.focus_only)
@@ -2586,205 +2551,6 @@ def parse(line: bytes) -> dict | None:
     return msg if isinstance(msg, dict) else None
 
 
-MACOS_ASK_TIMEOUT = 15.0  # covers teardown and the wait for commit, on a monotonic clock
-MACOS_ASK_FRAMES = {'ask_prepare', 'ask_ready', 'ask_payload', 'ask_commit', 'ask_accepted', 'ask_abort'}
-
-
-@dataclass(eq=False, repr=False)
-class _PreparedAsk:
-    request_id: str
-    task: int
-    deadline: float
-    ask: dict | None
-    timer: asyncio.TimerHandle | None = None
-    ready: bool = False
-
-    def frame(self, kind: str) -> dict:
-        return {'type': kind, 'version': 1, 'requestId': self.request_id, 'task': self.task}
-
-
-class MacOSAskAdapter:
-    """Private JSONL admission. Only the reader can commit; teardown never admits."""
-
-    def __init__(self, agent: Agent, *, timeout=MACOS_ASK_TIMEOUT):
-        self.agent, self.timeout = agent, timeout
-        self.versioned = False
-        self.stage: _PreparedAsk | None = None
-        self.lifecycle = asyncio.Lock()
-        self.jobs: set[asyncio.Task] = set()
-        # Native task IDs increase for the lifetime of the child. Keep a bounded
-        # tombstone set for replacement requests within the newest task.
-        self.latest_task = self.committed_task = self.stopped_task = 0
-        self.request_ids: set[str] = set()
-        self.resume_ids: set[str] = set()
-
-    async def resume(self, msg: dict) -> None:
-        """Accept a private one-shot permit only for the currently paused epoch."""
-        token, task = msg.get('resume_id'), msg.get('task')
-        if (set(msg) != {'type', 'task', 'resume_id'} or type(task) is not int
-                or not isinstance(token, str) or not 1 <= len(token) <= 128
-                or token in self.resume_ids or len(self.resume_ids) >= 4096):
-            return
-        try:
-            if len(token.encode('utf-8')) > 128:
-                return
-        except UnicodeError:
-            return
-        a = self.agent
-        if task != a.task or a.stopped or a.paused is None or not a.needs_look:
-            return
-        self.resume_ids.add(token)
-        a.macos_resume = (task, a.epoch, token)
-        # Agent.handle resumes synchronously, without yielding between the
-        # permit installation and release of the pause gate.
-        await self.deliver({'type': 'resume', 'task': task})
-
-    def revoke(self, stage: _PreparedAsk) -> None:
-        if self.stage is stage:
-            self.stage = None
-        if stage.timer is not None:
-            stage.timer.cancel()
-            stage.timer = None
-        stage.ask = None
-
-    def live(self, stage: _PreparedAsk) -> bool:
-        if self.stage is not stage:
-            return False
-        if asyncio.get_running_loop().time() >= stage.deadline:
-            self.revoke(stage)
-            return False
-        return True
-
-    def background(self, work) -> None:
-        job = asyncio.create_task(work)
-        self.jobs.add(job)
-
-        def finished(job):
-            self.jobs.discard(job)
-            if not job.cancelled():
-                job.exception()  # no late task error or staged payload in protocol output
-
-        job.add_done_callback(finished)
-
-    async def prepare(self, stage: _PreparedAsk) -> None:
-        async with self.lifecycle:
-            if not self.live(stage):
-                return
-            try:
-                await self.agent.prepare_ask()
-                if self.live(stage):
-                    stage.ready = True
-                    self.agent.emit(stage.frame('ask_ready'))
-            except Exception:
-                self.revoke(stage)  # teardown/ACK failure cannot authorize a commit
-
-    def frame(self, msg: dict) -> None:
-        kind, request_id, task = msg['type'], msg.get('requestId'), msg.get('task')
-        if (kind not in ('ask_prepare', 'ask_payload', 'ask_commit', 'ask_abort') or
-                type(msg.get('version')) is not int or msg['version'] != 1 or
-                type(task) is not int or not 0 < task < (1 << 63) or
-                not isinstance(request_id, str) or not 1 <= len(request_id) <= 128):
-            return
-        try:
-            if len(request_id.encode('utf-8')) > 128:
-                return
-        except UnicodeError:
-            return
-        fields = {'type', 'version', 'requestId', 'task'}
-        if set(msg) != (fields | {'ask'} if kind == 'ask_payload' else fields):
-            return
-
-        stage = self.stage
-        if kind == 'ask_prepare':
-            if task < self.latest_task or task <= max(self.committed_task, self.stopped_task, self.agent.task):
-                return
-            if task > self.latest_task:
-                self.latest_task = task
-                self.request_ids.clear()
-            if request_id in self.request_ids or len(self.request_ids) >= 128:
-                return
-            self.request_ids.add(request_id)
-            if stage is not None:
-                self.revoke(stage)
-            loop = asyncio.get_running_loop()
-            stage = self.stage = _PreparedAsk(request_id, task, loop.time() + self.timeout, None)
-            stage.timer = loop.call_at(stage.deadline, self.revoke, stage)
-            self.background(self.prepare(stage))
-        elif stage is not None and (request_id, task) == (stage.request_id, stage.task) and self.live(stage):
-            if kind == 'ask_abort':
-                self.revoke(stage)
-            elif kind == 'ask_payload' and stage.ready and stage.ask is None:
-                ask = msg['ask']
-                if (isinstance(ask, dict) and ask.get('type') == 'ask' and
-                        type(ask.get('task')) is int and ask['task'] == task and
-                        isinstance(ask.get('text'), str) and
-                        ('approval' not in ask or isinstance(ask['approval'], str))):
-                    stage.ask = ask
-            elif kind == 'ask_commit' and stage.ready and (ask := stage.ask) is not None:
-                self.revoke(stage)  # consume before any callback; no replay even on error
-                self.committed_task = task
-                self.agent.admit_ask(ask, lambda: self.agent.emit(stage.frame('ask_accepted')))
-
-    async def control(self, msg: dict) -> None:
-        async with self.lifecycle:
-            await self.deliver(msg)
-
-    async def deliver(self, msg: dict) -> None:
-        try:
-            await self.agent.handle(msg)
-        except Exception as e:
-            self.agent.emit({'type': 'error', 'task': msg.get('task', 0), 'message': f'내부 오류: {e!r}'})
-
-    async def read(self, reader: asyncio.StreamReader) -> None:
-        try:
-            while line := await reader.readline():
-                if not line.endswith(b'\n'):
-                    break  # EOF fragments are not frames, even if valid JSON
-                try:
-                    msg = parse(line)
-                except RecursionError:
-                    msg = None
-                if msg is None:
-                    print('ignored bad message', file=sys.stderr)
-                    continue
-                kind = msg.get('type')
-                if isinstance(kind, str) and kind in MACOS_ASK_FRAMES:
-                    self.versioned = True  # a versioned peer cannot fall back to a raw ask
-                    try:
-                        self.frame(msg)
-                    except Exception:
-                        self.agent.emit({'type': 'error', 'task': msg.get('task', 0), 'message': '요청을 시작하지 못했어.'})
-                elif not self.versioned:
-                    await self.deliver(msg)  # legacy stdin peers; in-process callers do not use this adapter
-                elif kind in ('stop', 'new_chat'):
-                    stage = self.stage
-                    task = msg.get('task')
-                    matches_stage = stage is not None and type(task) is int and task == stage.task
-                    if kind == 'stop' and type(task) is int and matches_stage:
-                        self.stopped_task = max(self.stopped_task, task)
-                    if stage is not None and (kind == 'new_chat' or matches_stage):
-                        self.revoke(stage)
-                    if kind == 'new_chat' or (type(task) is int and task == self.agent.task
-                                               and not self.agent.stopped):
-                        self.background(self.control(msg))
-                        await asyncio.sleep(0)  # let the stop gate run before another frame if no teardown owns it
-                elif kind == 'resume':
-                    await self.resume(msg)
-                elif kind != 'ask' and not (kind == 'warm' and self.stage is not None):
-                    await self.deliver(msg)  # ordinary callbacks can complete during teardown
-        finally:
-            if self.stage is not None:
-                self.revoke(self.stage)
-            jobs = list(self.jobs)
-            for job in jobs:
-                job.cancel()
-            await asyncio.gather(*jobs, return_exceptions=True)
-            try:
-                await self.agent.halt()
-            finally:
-                await self.agent.disconnect()
-
-
 async def main() -> None:
     if not MATHBONG:
         drop_other_credentials(os.environ)
@@ -2793,7 +2559,16 @@ async def main() -> None:
     agent = Agent(lambda m: out.write(json.dumps(m, ensure_ascii=False) + "\n"), history=WORKDIR / "history")
     reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    await MacOSAskAdapter(agent).read(reader)
+    while line := await reader.readline():
+        if (msg := parse(line)) is None:
+            print("ignored bad message", file=sys.stderr)
+            continue
+        try:
+            await agent.handle(msg)
+        except Exception as e:
+            agent.emit({"type": "error", "task": msg.get("task", 0), "message": f"내부 오류: {e!r}"})
+    await agent.halt()
+    await agent.disconnect()
 
 
 if __name__ == "__main__":

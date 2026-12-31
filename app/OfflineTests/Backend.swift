@@ -1,4 +1,4 @@
-// Standalone only. --strict-ax runs the pure AX-source fixture, no native entry point.
+// Standalone only: compile with Actions, Screen, Play, GameInput, KeyTiming and TaskUI. No app entry point.
 import AppKit
 
 enum Main { static let appName = "Offline", isMathbong = false }
@@ -125,156 +125,6 @@ enum Drawing {
         safety.intervened()
         precondition(!check("newer", revision: safety.permission(14)!))
         precondition(!safety.looked(14, revision: revision) && safety.needsLook)
-    }
-
-    static func strictAX() throws {
-        final class Fake {
-            // Same process, two windows. A's focus, unnamed button with a
-            // child label, and sheet are all distinct from B's handles.
-            var front = 1, secure = false, generation = 4, trace: [String] = [], transitions = [1]
-            var parent = [2: 1, 3: 2, 4: 2, 5: 4, 6: 1, 7: 6, 11: 10, 12: 11]
-            var windowOverride: [Int: Int] = [:]
-            var kids = [1: [2], 2: [3, 4], 4: [5], 6: [7], 10: [11], 11: [12]]
-            var sheets = [6], moveOnSheet = false, forceFocus: Int?, leaveA = false, secureOnValue = false
-            var moveOnLabel = false, secureField: Int?
-            let roles = [1: "AXWindow", 2: "AXGroup", 3: "AXTextField", 4: "AXButton", 5: "AXStaticText",
-                         6: "AXSheet", 7: "AXStaticText", 10: "AXWindow", 11: "AXTextField", 12: "AXStaticText"]
-            func switchTo(_ window: Int) { front = window; transitions.append(window) }
-            var source: StrictAXSource<Int> {
-                StrictAXSource(available: { !self.secure }, focusedWindow: {
-                    self.trace.append("focusWindow=\(self.front)"); return self.front
-                }, focus: {
-                    let focus = self.forceFocus ?? (self.front == 1 ? 3 : 11)
-                    self.trace.append("focus=\(focus)"); return focus
-                }, owns: { self.roles[$0] != nil }, parent: {
-                    self.trace.append("parent:\($0)"); return self.parent[$0]
-                }, enclosingWindow: { node in
-                    self.windowOverride[node] ?? (node < 10 ? 1 : 10)
-                }, subrole: { self.secureField == $0 ? "AXSecureTextField" : nil }, role: { self.roles[$0] },
-                text: { node, key in
-                    self.trace.append("text:\(node):\(key)@\(self.front)")
-                    if self.secureOnValue, node == 3, key == "AXValue" { self.secure = true }
-                    if self.moveOnLabel, node == 5, key == "AXValue" { self.parent[5] = 10 }
-                    switch (node, key) {
-                    case (1, "AXTitle"), (10, "AXTitle"): return "same title"
-                    case (3, "AXValue"): return "A focus"
-                    case (5, "AXValue"): return "A child label"
-                    case (6, "AXTitle"): return "A sheet"
-                    case (7, "AXValue"): return "A sheet child"
-                    case (11, "AXValue"), (12, "AXValue"): return "B private"
-                    default: return nil
-                    }
-                }, flag: { node, key in
-                    self.trace.append("flag:\(node):\(key)@\(self.front)"); return nil
-                }, children: { node, key, limit, recheck in
-                    self.trace.append("children:\(node):\(key)@\(self.front)")
-                    if self.moveOnSheet, key == "AXSheets" { self.switchTo(10) }
-                    if self.moveOnSheet, !self.leaveA, node == 5, key == "AXChildren" { self.switchTo(1) }
-                    try recheck()
-                    let list = key == "AXSheets" ? self.sheets : self.kids[node, default: []]
-                    return (Array(list.prefix(limit)), list.count <= limit)
-                })
-            }
-            var content: [String] { trace.filter { $0.hasPrefix("text:") || $0.hasPrefix("children:") || $0.hasPrefix("flag:") } }
-            func walk(_ span: StrictSpan<Int>) -> StrictAXWalk<Int> {
-                StrictAXWalk(span, source: source, current: { self.generation == 4 })
-            }
-        }
-        let window = StrictSpan(window: 1, root: 1, focusPolicy: .window)
-        let subtree = StrictSpan(window: 1, root: 2, focusPolicy: .subtree(role: "AXGroup"))
-        let fake = Fake(); fake.moveOnSheet = true
-        let acquired = try fake.walk(window).collect { "Owner" }
-        let lines = acquired.exposed.map { acquired.rows[$0].line }
-        precondition(acquired.reasons.isEmpty && acquired.header == "app: Owner\nwindow: same title\n")
-        precondition(acquired.rows.map(\.element) == [3, 6, 7, 4] && lines == [
-            "textfield value=\"A focus\" focused", "sheet \"A sheet\"", "text \"A sheet child\"", "button \"A child label\""])
-        precondition(fake.transitions == [1, 10, 1] && !fake.trace.contains("focus=11"))
-        precondition(["text:3:AXValue@1", "children:1:AXSheets@1", "text:6:AXTitle@10", "children:6:AXChildren@10",
-                      "children:1:AXChildren@10", "children:4:AXChildren@10", "text:5:AXValue@10"].allSatisfy { fake.content.contains($0) })
-        precondition(fake.content.allSatisfy { Int($0.split(separator: ":")[1])! < 10 })
-        print("Strict AX A→B→A: focus=3, AXSheets@1, sheet=6/child=7 and AXChildren=1,4/label=5 while B is current; rows=[3,6,7,4], zero B content")
-
-        let small = Fake()
-        let scoped = try small.walk(subtree).collect { preconditionFailure("subtree queried app header") }
-        precondition(scoped.reasons.isEmpty && scoped.header == "targetPath: Focus / AXGroup\n")
-        precondition(scoped.rows.map(\.element) == [3, 4])
-        precondition(small.content.allSatisfy { (2...5).contains(Int($0.split(separator: ":")[1])!) && !$0.contains("AXSheets") })
-        try small.walk(subtree).validate(scoped.witness)
-
-        // Each failed acquisition leaves no returned stage (no text, capture
-        // metadata or action IDs). An out-of-span handle may be inspected for
-        // identity links, but never becomes a content target.
-        for mode in 0..<9 {
-            let bad = Fake()
-            switch mode {
-            case 0: bad.front = 10
-            case 1: bad.forceFocus = 11
-            case 2: bad.kids[2]?.append(12)
-            case 3: bad.sheets = [12]
-            case 4: bad.moveOnLabel = true
-            case 5: bad.secureOnValue = true
-            case 6: bad.generation += 1
-            case 7: bad.moveOnSheet = true; bad.leaveA = true
-            default: bad.secureField = 3
-            }
-            precondition((try? bad.walk(window).collect { "Owner" }) == nil, "unexpected stage \(mode)")
-            precondition(bad.content.allSatisfy { Int($0.split(separator: ":")[1])! < 10 })
-            if [0, 1, 6, 8].contains(mode) { precondition(bad.content.isEmpty) }
-        }
-        // Delivery performs identity reads only. Reparent a used label within
-        // A, detach the subtree, move focus, enter secure input or expire the
-        // generation after collection: no release of the staged payload.
-        for mode in 0..<6 {
-            let delayed = Fake(), span = mode == 1 ? subtree : window
-            let staged = try delayed.walk(span).collect { "Owner" }
-            delayed.trace = []
-            switch mode {
-            case 0: delayed.parent[5] = 6
-            case 1: delayed.parent[2] = 10
-            case 2: delayed.forceFocus = 4
-            case 3: delayed.secure = true
-            case 4: delayed.generation += 1
-            default: delayed.windowOverride[5] = 10
-            }
-            precondition((try? delayed.walk(span).validate(staged.witness)) == nil && delayed.content.isEmpty)
-        }
-
-        // Real ID cache type: staging/abandoning does not expose the number,
-        // and a later observation cannot recycle a possibly published ID.
-        var active = Versions<Int>()
-        let old = active.add([10], name: String.init).first!
-        active.forget()
-        var tentative = active
-        let fresh = tentative.add(acquired.rows.map(\.element), name: String.init).map(String.init)
-        active.reserveNumbers(from: tentative)
-        precondition((try? active.element(String(old))) == nil && fresh.allSatisfy { (try? active.element($0)) == nil })
-        precondition(Set(fresh).isDisjoint(with: active.add([11], name: String.init).map(String.init)))
-
-        let safety = Safety(), task = 18
-        safety.prepare(); safety.target = 42; safety.begin(task)
-        let epoch = safety.keyboardTargetEpoch
-        func reserve() -> Safety.ResumePermit? { safety.reserveResume(task: task, pid: 42, epoch: epoch, scope: 4) }
-        precondition(reserve() == nil)
-        precondition(safety.setPaused(true, task: task))
-        let permit = reserve()!
-        precondition(safety.permission(task) == nil && !safety.setPaused(false, task: task))
-        precondition(reserve() == nil && !safety.beginResumePublication(permit))
-        precondition(safety.beginResume(permit) && !safety.beginResume(permit))
-        precondition(safety.beginResumePublication(permit) && !safety.beginResumePublication(permit))
-        precondition(!safety.commitResume(permit) { _ in preconditionFailure("installed before publication") })
-        safety.cancelResume(permit)
-        precondition(!safety.endResumePublication(permit) && safety.permission(task) == nil && reserve() == nil)
-        safety.intervened()
-        let next = reserve()!
-        precondition(safety.beginResume(next) && safety.beginResumePublication(next) && safety.endResumePublication(next))
-        precondition(!safety.endResumePublication(next) && safety.permission(task) == nil)
-        var installedRevision: Int?
-        precondition(safety.commitResume(next) { installedRevision = $0; return true })
-        precondition(installedRevision != nil && safety.permission(task) == installedRevision && !safety.needsLook)
-        precondition(!safety.commitResume(next) { _ in preconditionFailure("duplicate install") })
-        safety.block()
-        precondition(reserve() == nil)
-        print("Strict AX positive window/subtree; 9 acquisition and 6 delivery failures; one-shot paused read/publication/commit passed")
     }
 
     static func transcriptIdentity() throws {
@@ -678,14 +528,6 @@ enum Drawing {
     }
 
     static func main() throws {
-        if CommandLine.arguments.dropFirst().elementsEqual(["--strict-ax"]) {
-            captureBudget()
-            wholeCaptureFields()
-            snapshotLease()
-            try strictAX()
-            print("Scoped budget, whole-field and snapshot regressions passed")
-            return
-        }
         captureBudget()
         wholeCaptureFields()
         snapshotLease()

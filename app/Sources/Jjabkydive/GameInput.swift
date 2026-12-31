@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 
-#if !GAME_CANDIDATE_OFFLINE
 struct GameInput {
     static let codes = ["shift": kVK_Shift, "w": kVK_ANSI_W, "a": kVK_ANSI_A, "s": kVK_ANSI_S, "d": kVK_ANSI_D, "space": kVK_Space]
     let dx, dy, milliseconds: Int
@@ -16,9 +15,9 @@ struct GameInput {
                   !["d", "f"].contains(String(cString: number.objCType)), let n = raw as? Int, range.contains(n) else { throw invalid }
             return n
         }
-        dx = try integer("dx", 0, GameMotionPlan.deltaRange)
-        dy = try integer("dy", 0, GameMotionPlan.deltaRange)
-        milliseconds = try integer("duration_ms", 100, GameMotionPlan.durationRange)
+        dx = try integer("dx", 0, -1000...1000)
+        dy = try integer("dy", 0, -1000...1000)
+        milliseconds = try integer("duration_ms", 100, 1...2000)
         guard args.keys.allSatisfy({ ["dx", "dy", "keys", "button", "duration_ms"].contains($0) }),
               let names = (args["keys"] ?? [String]()) as? [String], names.count <= Self.codes.count,
               Set(names).count == names.count, names.allSatisfy({ Self.codes[$0] != nil }) else { throw invalid }
@@ -31,17 +30,9 @@ struct GameInput {
     }
 
     func events(from origin: CGPoint) throws -> (pairs: [(CGEvent, CGEvent)], motion: CGEvent?) {
-        (try holdPairs(from: origin), try relativeMotion(from: origin, dx: dx, dy: dy))
-    }
-
-    func motionPlan() -> GameMotionPlan { GameMotionPlan(dx: dx, dy: dy, milliseconds: milliseconds) }
-
-    private var flags: CGEventFlags { keys.contains("shift") ? .maskShift : [] }
-
-    func holdPairs(from origin: CGPoint) throws -> [(CGEvent, CGEvent)] {
         let failure = Failure("Game events unavailable.")
         var pairs: [(CGEvent, CGEvent)] = []
-        let flags = self.flags
+        let flags: CGEventFlags = keys.contains("shift") ? .maskShift : []
         for name in keys {
             guard let code = Self.codes[name],
                   let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true),
@@ -59,86 +50,24 @@ struct GameInput {
             down.flags = flags; up.flags = flags
             pairs.append((down, up))
         }
-        return pairs
-    }
-
-    /// Construct only; the caller owns the validated origin, deadline and posting.
-    func relativeMotion(from origin: CGPoint, dx: Int, dy: Int) throws -> CGEvent? {
-        guard dx != 0 || dy != 0 else { return nil }
+        if dx == 0 && dy == 0 { return (pairs, nil) }
         let type: CGEventType = button == nil ? .mouseMoved : button == .left ? .leftMouseDragged : .rightMouseDragged
         let end = CGPoint(x: origin.x + CGFloat(dx), y: origin.y + CGFloat(dy))
-        guard let move = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: end, mouseButton: button ?? .left) else { throw Failure("Game events unavailable.") }
+        guard let move = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: end, mouseButton: button ?? .left) else { throw failure }
         move.flags = flags
         move.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
         move.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
-        return move
-    }
-}
-#endif
-
-/// A candidate owns the exact pin obtained before confirmation. Labels are for
-/// display only; neither labels nor the picker's PID establish window identity.
-protocol GameCandidateProbe {
-    associatedtype Window
-    func acquire(pickerOwnerPID: pid_t?) throws -> (Window, String, String)
-    func validate(_ window: Window) throws
-}
-
-final class GameInputCandidate<Probe: GameCandidateProbe> {
-    let appLabel: String
-    let windowLabel: String
-    private let probe: Probe
-    private let window: Probe.Window
-
-    private init(probe: Probe, window: Probe.Window, appLabel: String, windowLabel: String) {
-        self.probe = probe; self.window = window
-        self.appLabel = appLabel; self.windowLabel = windowLabel
-    }
-
-    static func acquire(using probe: Probe, pickerOwnerPID: pid_t? = nil) throws -> GameInputCandidate {
-        let (window, appLabel, windowLabel) = try probe.acquire(pickerOwnerPID: pickerOwnerPID)
-        try probe.validate(window)
-        return GameInputCandidate(probe: probe, window: window, appLabel: appLabel, windowLabel: windowLabel)
-    }
-
-    /// Call after confirmation. Failure never replaces or reacquires the pin.
-    func validatedWindow() throws -> Probe.Window {
-        try probe.validate(window)
-        return window
+        return (pairs, move)
     }
 }
 
-/// Both operations must run on Actions.queue, not the main queue. The caller
-/// must arrange confirmation and retain the candidate across it.
-#if !GAME_CANDIDATE_OFFLINE
-struct LiveGameCandidateProbe: GameCandidateProbe {
-    func acquire(pickerOwnerPID: pid_t?) throws -> (GameWindow, String, String) {
-        dispatchPrecondition(condition: .onQueue(Actions.queue))
-        guard let pid = Actions.frontmost(), pickerOwnerPID == nil || pickerOwnerPID == pid,
-              let target = NSRunningApplication(processIdentifier: pid) else { throw GameWindow.lost }
-        let window = try GameWindow(target)
-        var title: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(window.window, kAXTitleAttribute as CFString, &title)
-        return (window, target.localizedName ?? "Application", status == .success ? (title as? String ?? "Window") : "Window")
-    }
-
-    func validate(_ window: GameWindow) throws {
-        dispatchPrecondition(condition: .onQueue(Actions.queue))
-        guard Actions.frontmost() == window.pid,
-              window.app.child(kAXFocusedUIElementAttribute) != nil else { throw GameWindow.lost }
-        try window.validate([])
-    }
-}
-
-/// Pin the focused AX window and the matching frontmost CG window number.
-/// PID and geometry matching cannot prove that these represent the same window.
+/// Pin both AX identity and the on-screen window number. A matching process or
+/// a replacement window with identical geometry is not enough.
 struct GameWindow {
     static let lost = Failure("The original game window must be in front, unobstructed and not accepting text.")
-    private let target: NSRunningApplication
     let pid: pid_t, app: AXUIElement, window: AXUIElement, frame: CGRect, number: CGWindowID
 
     init(_ target: NSRunningApplication) throws {
-        self.target = target
         pid = target.processIdentifier
         app = AXUIElement.app(pid)
         guard !target.isTerminated, Actions.frontmost() == pid, let focused = app.child(kAXFocusedWindowAttribute),
@@ -165,7 +94,7 @@ struct GameWindow {
     }
 
     func stillFront(_ points: [CGPoint]) -> Bool {
-        !target.isTerminated && target.isActive && (try? Self.frontWindow(pid, frame, points)) == number
+        (try? Self.frontWindow(pid, frame, points)) == number
     }
 
     func validate(_ points: [CGPoint]) throws {
@@ -207,4 +136,3 @@ final class GameHold: @unchecked Sendable {
         while let event = releases.popLast() { send(event) }
     }
 }
-#endif

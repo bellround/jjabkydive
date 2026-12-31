@@ -124,111 +124,6 @@ struct PendingAskGuard {
     }
 }
 
-/// Main-thread admission state. The fixture uses the same transitions with an
-/// inert transaction; production retains the exact ChildAskTransport.Request.
-final class AskLifecycle<Transaction: AnyObject> {
-    struct Target: Equatable {
-        let revision: Int, epoch: Int
-        let pid: Int32
-    }
-
-    enum Outcome: Equatable { case unsent, partialDisclosure, fullDisclosure, acceptanceUnknown, accepted }
-    enum Disclosure { case none, partial, full }
-    private enum Phase: Equatable { case capturing, preparing, staged, validating, publishing, committing, accepted, retired }
-    private var phase = Phase.capturing
-    private(set) var target: Target?
-    private(set) var generation: UInt64?
-    private(set) var transaction: Transaction?
-    let task: Int
-    let original: String
-    private let editorRevision: Int
-
-    init(task: Int, original: String, editorRevision: Int) {
-        self.task = task
-        self.original = original
-        self.editorRevision = editorRevision
-    }
-
-    var accepted: Bool { phase == .accepted }
-    var canRetarget: Bool { phase == .capturing }
-
-    func prepare(_ target: Target) -> Bool {
-        guard phase == .capturing else { return false }
-        self.target = target
-        phase = .preparing
-        return true
-    }
-
-    func stage(_ request: Transaction, task: Int, generation: UInt64, expected: UInt64) -> Bool {
-        guard phase == .preparing, task == self.task, generation == expected else { return false }
-        self.generation = generation
-        transaction = request
-        phase = .staged
-        return true
-    }
-
-    func matches(_ request: Transaction, task: Int, generation: UInt64) -> Bool {
-        phase != .retired && transaction === request && self.task == task && self.generation == generation
-    }
-
-    func ready(_ request: Transaction) -> Bool {
-        guard phase == .staged, transaction === request else { return false }
-        phase = .validating
-        return true
-    }
-
-    func publish(_ request: Transaction, live: Target?, captureValid: Bool) -> Bool {
-        guard phase == .validating, transaction === request, live == target, captureValid else { return false }
-        phase = .publishing
-        return true
-    }
-
-    func payloadPublished(_ request: Transaction, live: Target?) -> Bool {
-        guard phase == .publishing, transaction === request, live == target else { return false }
-        phase = .committing
-        return true
-    }
-
-    // Compatibility for older offline lifecycle checks.
-    func commit(_ request: Transaction, live: Target?, captureValid: Bool) -> Bool {
-        publish(request, live: live, captureValid: captureValid) && payloadPublished(request, live: live)
-    }
-
-    func accept(_ request: Transaction, live: Target?, job: inout TaskUI) -> Bool {
-        guard phase == .committing, transaction === request, live == target,
-              job.id == task, !job.sent, !job.paused else { return false }
-        phase = .accepted
-        job.sent = true
-        return true
-    }
-
-    /// Obtain publication evidence synchronously before mutating Safety or
-    /// retiring this task. The transport call must not deliver inline events.
-    func retire(disclosure: (Transaction) -> Disclosure = { _ in .none }, revoke: (Transaction) -> Bool) -> Outcome {
-        precondition(phase != .retired)
-        let published = transaction.map(revoke) ?? false
-        let disclosed = transaction.map(disclosure) ?? .none
-        let outcome: Outcome
-        if accepted { outcome = .accepted }
-        else if published { outcome = .acceptanceUnknown }
-        else {
-            switch disclosed {
-            case .none: outcome = .unsent
-            case .partial: outcome = .partialDisclosure
-            case .full: outcome = .fullDisclosure
-            }
-        }
-        phase = .retired
-        transaction = nil
-        return outcome
-    }
-
-    func restore(_ outcome: Outcome, editorRevision: Int, hasDraft: Bool) -> String? {
-        guard outcome == .unsent, self.editorRevision == editorRevision, !hasDraft else { return nil }
-        return original
-    }
-}
-
 struct SubmissionDeadline {
     let milliseconds: Int64
 
@@ -286,8 +181,6 @@ enum DraftRoute: Equatable {
 enum RequestLabels {
     static let locked = "AI 요청 일시 중단"
     static let notice = "AI 요청은 일시적으로 사용할 수 없어. 입력한 내용은 그대로 남아 있어."
-    static let acceptanceUnknown = "요청이 접수됐는지 확인하지 못했어. 다시 보내지 말고 대화창에서 확인해줘."
-    static let disclosed = "요청 또는 화면의 일부가 에이전트에 전달됐어. 접수되지는 않았지만 다시 보내기 전에 확인해줘."
 
     static func prompt(drawing: Bool) -> String {
         if TaskUI.askLocked { return drawing ? "화면에 그리는 중 · Esc로 종료" : "명령을 입력해 줘 · /기록 · /설정" }
@@ -404,8 +297,7 @@ struct TaskUI {
     }
 
     // Defense at the macOS transport boundary, even for a stale UI callback.
-    static let askLocked = true
-    static let guardedResultsEnabled = false
+    static let askLocked = false
     static func allowsOutbound(_ type: String?) -> Bool {
         guard let type else { return false }
         return type != "resume" && !(askLocked && type == "ask")
@@ -540,10 +432,6 @@ struct TaskUI {
         var message: [String: Any] = ["type": "ask", "task": id, "text": text, "approval": mode,
                                       "focusOnly": focused, "capabilities": Self.capabilities, "targetPath": path]
         for key in ["model", "mathbong_model"] { message[key] = fields[key] }
-        if fields["model"] == "game" {
-            message["platform"] = "darwin"
-            message["capabilities"] = Self.capabilities + ["macos_game_only"]
-        }
         message["screen"] = screen
         if screen != nil { message["capture"] = capture }
         if !focused {
