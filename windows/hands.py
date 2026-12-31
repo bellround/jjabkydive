@@ -39,6 +39,10 @@ class Failure(Exception):
     """Goes back to Claude as text."""
 
 
+class Moved(Failure):
+    """The window or its focus changed while it was read."""
+
+
 # --- plain logic ---
 
 
@@ -1412,6 +1416,17 @@ class Hands:
         return {'ok': True}
 
     def observe(self, *, focused=False, resume_hwnd=None):
+        """A page that is loading moves its focus while it is read. Read a whole new snapshot then, never a part of the old one."""
+        for _ in range(4):
+            try:
+                return self._observe(focused=focused, resume_hwnd=resume_hwnd)
+            except Moved:
+                if focused or resume_hwnd is not None:
+                    raise
+                time.sleep(0.15)
+        return self._observe()
+
+    def _observe(self, *, focused=False, resume_hwnd=None):
         self.retire_snapshot()
         root = self.check_pin() if focused else None
         app = self.target if focused or resume_hwnd is not None else self.require_target()
@@ -1469,9 +1484,9 @@ class Hands:
         # Recheck exact roots used before releasing rows, even if some other roots were omitted.
         for hwnd, e, key in roots:
             if not self.same_element(self.window_element(app, hwnd), (e, key)):
-                raise Failure(STALE)
+                raise Moved(STALE)
         if not self.same_focus(roots, foreground, focus):
-            raise Failure(STALE)
+            raise Moved(STALE)
         with s.lock:
             s.check(task)
             if s.capture_revision != revision or s.receipt(task) != epoch:

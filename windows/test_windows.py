@@ -1977,8 +1977,9 @@ def live_form(d: Driver):
         d.hands.set_target(H.app_of(form))
         screen = d("look")["screen"]
         print(screen)
-        name, memo, secret, check, save = ids(screen, "name", "memo", "secret", "private", "save")
-        assert "password, hidden" in screen
+        name = ids(screen, "name", "memo", "private", "save")[0]
+        hidden = lambda screen: next(line.split()[0] for line in screen.split("\n") if "(password, hidden)" in line)
+        assert hidden(screen) and "secret" not in screen  # not even its name is told
 
         # In front.
         d("click", element=name, then="nothing")
@@ -2002,7 +2003,7 @@ def live_form(d: Driver):
         screen = d("press_keys", keys=["1", "2"], waits=[300, 200])["screen"]
         assert time.monotonic() - began > 0.5 and 'value="12"' in screen, screen
         screen = d("press_keys", keys=["ctrl+a", "delete"])["screen"]
-        d("click", element=ids(screen, "secret")[0], then="nothing")
+        d("click", element=hidden(screen), then="nothing")
         assert "password" in d("type_text", ok=False, text="x")["text"]
         print("ok live: click, type, line break, checkbox, keys, password field")
 
@@ -2165,7 +2166,9 @@ def live_app():
         def __init__(self, emit, history):
             self.emit, self.history, self.got, self.waiting = emit, history, [], None
 
-        async def handle(self, m):
+        async def handle(self, m, *, admission=None, verify_scope=None):
+            if verify_scope and await verify_scope() is not True or admission and admission() is not True:
+                return
             self.got.append(m)
             if m["type"] == "result" and self.waiting and not self.waiting.done():
                 self.waiting.set_result(m)
