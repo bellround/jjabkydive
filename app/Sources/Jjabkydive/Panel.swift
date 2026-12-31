@@ -571,7 +571,9 @@ private struct Paper: ViewModifier {
             .frame(width: SoftPanel.width)
             .frame(maxHeight: .infinity, alignment: .top)
             .shadow(color: .black.opacity(light ? 0 : 0.7), radius: 2)  // keeps the white text readable where it is not dark behind it
-            .background((light ? Color.white : .black).opacity(0.12))  // also makes clicks land here; they fall through fully clear places
+            // Also makes clicks land here; they fall through fully clear places. More on a bright page: its lines and
+            // scroll bars looked like parts of the bubble.
+            .background(light ? Color.white.opacity(0.75) : .black.opacity(0.12))
             .background {  // a little larger than the bubble, so the bright line on its edge is cut off
                 Color.clear.glassEffect(.clear, in: .rect(cornerRadius: radius + 2)).padding(-2)
             }

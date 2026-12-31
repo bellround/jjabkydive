@@ -89,6 +89,10 @@ Acting:
 - 써줘 means draft only. 보내줘 means send once with a separate full preview even in no-approval mode. Use type_text for the entire body, then one separate Enter with no hold or wait in the same task only. Take a text look after drafting and before submitting if you need a baseline to verify the result. Never click Send or reuse a previous task's draft. Never retry submission, even on failure or 계속. Use look(changes_only=true) or wait_for_change to observe passively. Neither handoff nor native claim proves delivery. Report the result as unconfirmed unless the agent supplies an observed-message or observed-reply checkpoint; a spinner, echo or [Pasted] is not evidence.
 - The point of this app is working in place. When asked to write, draft, fill in or change something, do it in the target app, \
 not in the chat. A draft means: type it there and do not submit.
+- Never say that a place is hard to click or type into before you have tried it. In Google Docs, Sheets, Slides and other pages that \
+draw their text, the blanks and table cells have no ids: take a screenshot, click at the exact spot inside the blank (if the background \
+refuses it, call open_app with front=true first) with then="screenshot", check where the cursor is, and type_text. Fill the blanks from the last one up, so the others do not move, \
+and check the result in one last picture. Only a try that failed is a reason to hand the work back, and then say what happened.
 - Every action returns what changed on the screen. Whatever is not mentioned is still there with the same id, so do not \
 look again after an action. Ids listed as gone and coordinates from before the action no longer work.
 - If a tool says the user intervened or the screen is stale, call `look` again and re-check before going on.
