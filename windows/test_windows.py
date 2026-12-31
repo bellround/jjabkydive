@@ -2228,7 +2228,7 @@ def live_app():
             H.bring_to_front(form)
             app.last_user = form
             app.send("오래")
-            pump(lambda: app.safety.running, 10, "the second task")
+            pump(lambda: app.sent[-1:] == ["오래"] and any(m.get("text") == "오래" for m in app.agent.got), 10, "the second task")
             H.user32.keybd_event(0x1B, 1, 0, 0), H.user32.keybd_event(0x1B, 1, 2, 0)
             pump(lambda: not app.busy, 5, "Esc")
             assert app.answer == "멈췄어." and any(m["type"] == "stop" for m in app.agent.got)
